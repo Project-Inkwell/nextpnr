@@ -1941,7 +1941,7 @@ bool XilinxImpl::clock_on_falling_edge(const CellInfo *cell, IdString clock_port
             return int_or_default(cell->params, id_IS_WCLK_INVERTED, 0) == 1;
         return false;
     }
-    const bool is_bram = cell->type == id_RAMB18E1_RAMB18E1 || cell->type == id_RAMB36E1_RAMB36E1;
+    const bool is_bram = cell->type.in(id_RAMB18E1_RAMB18E1, id_RAMB36E1_RAMB36E1, id_RAMB18E2_RAMB18E2, id_RAMB36E2_RAMB36E2);
     if (is_bram)
         return bram_clock_on_falling_edge(cell, clock_port);
     return false;
@@ -2036,15 +2036,16 @@ void XilinxImpl::assign_cell_tags()
                 ct.carry.x_sigs[i] = nullptr;
             }
             ct.carry.x_sigs[0] = ci->getPort(id_CYINIT);
-        } else if (ci->type == id_RAMB18E1_RAMB18E1 || ci->type == id_RAMB36E1_RAMB36E1) {
-            bool read_sdp = ((ci->type == id_RAMB18E1_RAMB18E1 &&
-                              int_or_default(ci->params, ctx->id("READ_WIDTH_B"), 0) == 36) ||
-                             (ci->type == id_RAMB36E1_RAMB36E1 &&
-                              int_or_default(ci->params, ctx->id("READ_WIDTH_B"), 0) == 72));
-            bool write_sdp = ((ci->type == id_RAMB18E1_RAMB18E1 &&
-                               int_or_default(ci->params, ctx->id("WRITE_WIDTH_B"), 0) == 36) ||
-                              (ci->type == id_RAMB36E1_RAMB36E1 &&
-                               int_or_default(ci->params, ctx->id("WRITE_WIDTH_B"), 0) == 72));
+        } else if (ci->type.in(id_RAMB18E1_RAMB18E1, id_RAMB36E1_RAMB36E1, id_RAMB18E2_RAMB18E2,
+                               id_RAMB36E2_RAMB36E2)) {
+            // Simple dual port is the full width on one port: 36 bits on an 18K, 72 on a 36K. The
+            // 7-series reads it on port B's width, UltraScale+ on port A's (UG573); both write it on B's.
+            const bool is_36k = ci->type.in(id_RAMB36E1_RAMB36E1, id_RAMB36E2_RAMB36E2);
+            const int full_width = is_36k ? 72 : 36;
+            const bool is_ultrascale = ci->type.in(id_RAMB18E2_RAMB18E2, id_RAMB36E2_RAMB36E2);
+            const IdString read_width = ctx->id(is_ultrascale ? "READ_WIDTH_A" : "READ_WIDTH_B");
+            bool read_sdp = int_or_default(ci->params, read_width, 0) == full_width;
+            bool write_sdp = int_or_default(ci->params, ctx->id("WRITE_WIDTH_B"), 0) == full_width;
             // The data-in setup and hold of each port follow its WRITE_MODE.
             const char *write_mode_a = bram_write_mode_code(ci, ctx->id("WRITE_MODE_A"));
             const char *write_mode_b = bram_write_mode_code(ci, ctx->id("WRITE_MODE_B"));

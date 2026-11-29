@@ -49,7 +49,9 @@ CELLS = {
 # CLK, which the packer's flip-flop calls CK (as 7-series' bels do).
 RENAMED = {"SLICE_FFX": {"CLK": "CK"}}
 
-BRAMS = {"RAMB18E1_RAMB18E1": ("RAMB18E1", "RAMB18E1/RAMB18E1"), "RAMB36E1_RAMB36E1": ("RAMB36E1", "RAMB36E1/RAMB36E1")}
+BRAMS = {"RAMB18E1_RAMB18E1": ("RAMB18E1", "RAMB18E1/RAMB18E1"), "RAMB36E1_RAMB36E1": ("RAMB36E1", "RAMB36E1/RAMB36E1"),
+         # UltraScale+: a RAMB18E2 is timed as the lower half's (RAMB180) bel
+         "RAMB18E2_RAMB18E2": ("RAMB18E2", "RAMB180/RAMB18E2_L"), "RAMB36E2_RAMB36E2": ("RAMB36E2", "RAMB36/RAMB36E2")}
 WRITE_MODES = ("NC", "RF", "WF")
 
 EDGES = {"posedge": ClockEdge.RISING, "negedge": ClockEdge.FALLING}
@@ -217,9 +219,10 @@ class TimingDir:
                 self.arcs(cell, entries + fallback.get(variant, []), clocked=clocked, renamed=RENAMED.get(variant, {}))
             for variant, source in BRAMS.items():
                 # The output registers' clocks are not the uarch's; a
-                # RAMB36's lower half is checked as its upper is.
+                # 7-series RAMB36's lower half is checked as its upper is (an
+                # UltraScale+ one's SDF states both halves).
                 entries = [e for e in self.cells.get(source, {}).get(g, []) if "REGCLK" not in str(e.from_pin if isinstance(e, parse_sdf.IOPath) else e.clock)]
-                if variant.startswith("RAMB36"):
+                if variant.startswith("RAMB36E1"):
                     entries += [lower(e) for e in entries if upper(e)]
                 for wsdp, rsdp, mode_a, mode_b in itertools.product((False, True), (False, True), WRITE_MODES, WRITE_MODES):
                     cell = self.timing.add_cell_variant(g, f"{variant}_{'WSDP' if wsdp else 'WTDP'}_{'RSDP' if rsdp else 'RTDP'}_{mode_a}_{mode_b}")
@@ -239,9 +242,9 @@ def rename(e, renamed):
 def dual_port(pin, clock, wsdp, rsdp):
     """In simple dual port, port A's data is written by port B's clock, and
     port B's is read by port A's."""
-    if wsdp and pin.startswith(("DIADI", "DIPADIP")):
+    if wsdp and pin.startswith(("DIADI", "DIPADIP", "DINADIN", "DINPADINP")):
         return clock.replace("CLKARDCLK", "CLKBWRCLK")
-    if rsdp and pin.startswith(("DOBDO", "DOPBDOP")):
+    if rsdp and pin.startswith(("DOBDO", "DOPBDOP", "DOUTBDOUT", "DOUTPBDOUTP")):
         return clock.replace("CLKBWRCLK", "CLKARDCLK")
     return clock
 
