@@ -2223,6 +2223,81 @@ void XC7Packer::pack_gt()
                     ci->disconnectPort(id_IB);
             }
         }
+        // A channel's GTREFCLK0 reaches only the quad's IBUFDS0, GTREFCLK1 only
+        // its IBUFDS1. A reference clock on the other one goes to the other pin,
+        // the CPLL's select left as the design gives it: Vivado places the PCIe
+        // core's GTREFCLK0 on the bel's GTREFCLK1 so, and that link trains.
+        {
+            const IdString id_ch = ctx->id("GTYE4_CHANNEL_GTYE4_CHANNEL");
+            const IdString id_r0 = ctx->id("GTREFCLK0"), id_r1 = ctx->id("GTREFCLK1");
+            const IdString id_b0 = ctx->id("IBUFDS0_GTYE4"), id_b1 = ctx->id("IBUFDS1_GTYE4");
+            for (auto &cell : ctx->cells) {
+                CellInfo *ci = cell.second.get();
+                if (ci->type != id_ch)
+                    continue;
+                for (auto [from, to, other] : {std::make_tuple(id_r0, id_r1, id_b1), std::make_tuple(id_r1, id_r0, id_b0)}) {
+                    NetInfo *net = ci->getPort(from);
+                    const bool driven_by_the_other_buffer =
+                            net != nullptr && net->driver.cell != nullptr && net->driver.cell->type == other;
+                    if (!driven_by_the_other_buffer || ci->getPort(to) != nullptr)
+                        continue;
+                    log_info("    %s: %s on %s, the pin %s reaches\n", ci->name.c_str(ctx), net->name.c_str(ctx),
+                             to.c_str(ctx), other.c_str(ctx));
+                    ci->disconnectPort(from);
+                    if (!ci->ports.count(to))
+                        ci->addInput(to);
+                    ci->connectPort(to, net);
+                    break;
+                }
+            }
+        }
+        // A BUFG_GT's CE and CLR are driven only by a BUFG_GT_SYNC: the site's
+        // CE and RST_PRE_OPTINV take the SYNC's CE_OUT and RST_OUT, nothing
+        // else. A design that drives them itself gets a SYNC in between, one
+        // for each clock and pair of controls, as Vivado puts one in.
+        {
+            const IdString id_bgt = ctx->id("BUFG_GT_BUFG_GT"), id_sync = ctx->id("BUFG_GT_BUFG_GT_SYNC");
+            const IdString id_cesync = ctx->id("CESYNC"), id_clrsync = ctx->id("CLRSYNC");
+            auto from_a_sync = [&](NetInfo *net, IdString port) {
+                return net != nullptr && net->driver.cell != nullptr && net->driver.cell->type == id_sync &&
+                       net->driver.port == port;
+            };
+            dict<std::tuple<IdString, IdString, IdString>, CellInfo *> syncs;
+            std::vector<CellInfo *> bufgs;
+            for (auto &cell : ctx->cells)
+                if (cell.second->type == id_bgt)
+                    bufgs.push_back(cell.second.get());
+            for (CellInfo *ci : bufgs) {
+                NetInfo *i = ci->getPort(id_I), *ce = ci->getPort(id_CE), *clr = ci->getPort(id_CLR);
+                if (i == nullptr || (ce == nullptr && clr == nullptr))
+                    continue;
+                if (from_a_sync(ce, id_cesync) && from_a_sync(clr, id_clrsync))
+                    continue;
+                auto key = std::make_tuple(i->name, ce ? ce->name : IdString(), clr ? clr->name : IdString());
+                CellInfo *sync = nullptr;
+                auto found = syncs.find(key);
+                if (found != syncs.end()) {
+                    sync = found->second;
+                } else {
+                    sync = ctx->createCell(ctx->idf("%s$sync", ci->name.c_str(ctx)), id_sync);
+                    for (IdString p : {id_CLK, id_CE, id_CLR})
+                        sync->addInput(p);
+                    sync->addOutput(id_cesync);
+                    sync->addOutput(id_clrsync);
+                    sync->connectPort(id_CLK, i);
+                    sync->connectPort(id_CE, ce ? ce : ctx->nets.at(ctx->id("$PACKER_VCC_NET")).get());
+                    sync->connectPort(id_CLR, clr ? clr : ctx->nets.at(ctx->id("$PACKER_GND_NET")).get());
+                    sync->connectPort(id_cesync, ctx->createNet(ctx->idf("%s$cesync", sync->name.c_str(ctx))));
+                    sync->connectPort(id_clrsync, ctx->createNet(ctx->idf("%s$clrsync", sync->name.c_str(ctx))));
+                    syncs[key] = sync;
+                    log_info("    BUFG_GT_SYNC %s for %s's CE and CLR\n", sync->name.c_str(ctx), ci->name.c_str(ctx));
+                }
+                ci->disconnectPort(id_CE);
+                ci->disconnectPort(id_CLR);
+                ci->connectPort(id_CE, sync->getPort(id_cesync));
+                ci->connectPort(id_CLR, sync->getPort(id_clrsync));
+            }
+        }
         // Apply LOC constraints on UltraScale+ GT/PCIE4/BUFG_GT cells first,
         // then preplace BUFG_GT_SYNC and BUFG_GT onto sites reachable from
         // their driving GTYE4_CHANNEL/IBUFDS_GTE4 clock output.
