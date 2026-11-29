@@ -52,11 +52,18 @@ class PipExtraData(BBAStruct):
 @dataclass
 class BelExtraData(BBAStruct):
     name_in_site: IdString
+    # (bel pin, value): each input a design that leaves it unconnected holds
+    # at a constant, as the device database states it.
+    ties: list = field(default_factory=list)
 
     def serialise_lists(self, context: str, bba: BBAWriter):
-        pass
+        bba.label(f"{context}_ties")
+        for pin, value in self.ties:
+            bba.u32(pin.index)
+            bba.u32(value)
     def serialise(self, context: str, bba: BBAWriter):
         bba.u32(self.name_in_site.index)
+        bba.slice(f"{context}_ties", len(self.ties))
 
 @dataclass
 class SiteInst(BBAStruct):
@@ -380,6 +387,8 @@ def import_tiletype(ch: Chip, tile: xilinx_device.Tile):
                 nb = tt.create_bel(name=full_bel_name, type=filters.get_bel_type_override(bel.bel_type()), z=z)
                 nb.site = variant_key
                 nb.extra_data = BelExtraData(name_in_site=ch.strs.id(bel_name))
+                nb.extra_data.ties = [(ch.strs.id(filters.get_bel_pin_name_override(bel.bel_type(), pin.name)), pin.tie())
+                                      for pin in bel.pins() if pin.tie() is not None and pin.dir() == "INPUT"]
                 if bel.bel_class() == "RBEL": nb.flags |= 2
                 if filters.is_global_bel(bel):
                     nb.flags |= BEL_FLAG_GLOBAL
@@ -700,6 +709,7 @@ def main():
                     continue
                 if len(n.wires) > 1:
                     node_wires = []
+                    wire_states_the_intent = []
                     node_cap = 0
                     node_res = 0
                     # Add interconnect tiles first for better delay estimates in nextpnr
@@ -716,6 +726,13 @@ def main():
                             if w.index not in tt_used_wires[w.tile.tile_type()]:
                                 continue
                             node_wires.append(NodeWire(w.tile.x, w.tile.y, w.index))
+                            wire_states_the_intent.append(w.intent() not in ("INTENT_DEFAULT", "GENERIC"))
+                    # The root's intent is the node's to nextpnr. On UltraScale+
+                    # Vivado gives the intent to one wire of a node only (a quad's
+                    # BEG, a CLE output's site side), the others are INTENT_DEFAULT:
+                    # the first wire that states it leads, interconnect tiles still
+                    # first among those that do.
+                    node_wires = [nw for _, nw in sorted(zip(wire_states_the_intent, node_wires), key=lambda pair: not pair[0])]
                     if node_wires and timing_file:
                         # A node of one wire left is still timed as all of its wires
                         ch.add_node(node_wires, timing_class=timing_file.node_class([(w.tile.tile_type(), w.name()) for w in n.wires]))
