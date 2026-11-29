@@ -603,6 +603,85 @@ void XC7Packer::pack_clocking()
     preplace_clocking();
 }
 
+// A BUFG_GT_SYNC drives its BUFG_GTs' CE and CLR through the BUFG_GTs' own
+// CE and CLR muxes, each of which takes only some of the quad's SYNCs, and it
+// takes its clock through a mux of its own. The packer placed each SYNC where
+// its clock reaches; this moves one, before routing, to a free SYNC whose
+// clock input and whose outputs to every BUFG_GT it drives are all reached
+// over dedicated routing (a few pips).
+void XilinxImpl::place_bufg_gt_syncs()
+{
+    const IdString id_sync = ctx->id("BUFG_GT_BUFG_GT_SYNC");
+    auto reaches = [&](WireId from, WireId to) {
+        if (from == WireId() || to == WireId())
+            return false;
+        pool<WireId> seen{from};
+        std::vector<WireId> frontier{from};
+        for (int depth = 0; depth < 6 && !frontier.empty(); depth++) {
+            std::vector<WireId> next;
+            for (WireId w : frontier) {
+                if (w == to)
+                    return true;
+                for (PipId pip : ctx->getPipsDownhill(w)) {
+                    WireId dst = ctx->getPipDstWire(pip);
+                    if (seen.insert(dst).second)
+                        next.push_back(dst);
+                }
+            }
+            frontier = std::move(next);
+        }
+        return seen.count(to) != 0;
+    };
+    // Every arc the SYNC sits on, as (source wire, sink wire) with it where it is now.
+    auto arcs_hold = [&](CellInfo *sync) {
+        for (auto &port : sync->ports) {
+            NetInfo *net = port.second.net;
+            if (net == nullptr || net->driver.cell == nullptr)
+                continue;
+            if (port.second.type == PORT_OUT) {
+                WireId src = ctx->getNetinfoSourceWire(net);
+                for (auto &usr : net->users)
+                    if (!reaches(src, ctx->getNetinfoSinkWire(net, usr, 0)))
+                        return false;
+            } else if (port.first == ctx->id("CLK")) {
+                if (net->driver.cell->bel == BelId())
+                    continue;
+                WireId src = ctx->getNetinfoSourceWire(net);
+                for (auto &usr : net->users)
+                    if (usr.cell == sync && !reaches(src, ctx->getNetinfoSinkWire(net, usr, 0)))
+                        return false;
+            }
+        }
+        return true;
+    };
+    for (auto &cell : ctx->cells) {
+        CellInfo *ci = cell.second.get();
+        if (ci->type != id_sync || ci->bel == BelId() || arcs_hold(ci))
+            continue;
+        BelId was = ci->bel;
+        PlaceStrength strength = ci->belStrength;
+        ctx->unbindBel(was);
+        BelId found;
+        for (BelId bel : ctx->getBels()) {
+            if (ctx->getBelType(bel) != id_sync || !ctx->checkBelAvail(bel))
+                continue;
+            ctx->bindBel(bel, ci, strength);
+            if (arcs_hold(ci)) {
+                found = bel;
+                break;
+            }
+            ctx->unbindBel(bel);
+        }
+        if (found == BelId()) {
+            ctx->bindBel(was, ci, strength);
+            log_warning("no BUFG_GT_SYNC site reaches every BUFG_GT %s drives\n", ci->name.c_str(ctx));
+        } else {
+            log_info("    moved BUFG_GT_SYNC %s to %s: its outputs reach its BUFG_GTs there\n", ci->name.c_str(ctx),
+                     ctx->nameOfBel(found));
+        }
+    }
+}
+
 // A constant on a hard-block input that no fabric route reaches (PCIE40E4's
 // MCAP_PERST*_B, which only the block's own reset logic drives) cannot be
 // routed. Vivado leaves such a pin unconnected and the block holds it; so does

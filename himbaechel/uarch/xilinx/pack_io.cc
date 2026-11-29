@@ -2239,8 +2239,15 @@ void XC7Packer::pack_gt()
                     NetInfo *net = ci->getPort(from);
                     const bool driven_by_the_other_buffer =
                             net != nullptr && net->driver.cell != nullptr && net->driver.cell->type == other;
-                    if (!driven_by_the_other_buffer || ci->getPort(to) != nullptr)
+                    // The pin it moves to is free when it carries nothing or a
+                    // constant (the design ties the unused reference clocks).
+                    NetInfo *there = ci->getPort(to);
+                    const bool to_is_free = there == nullptr || there->driver.cell == nullptr ||
+                                            there->driver.cell->type.in(id_GND, id_VCC, id_PSEUDO_GND, id_PSEUDO_VCC);
+                    if (!driven_by_the_other_buffer || !to_is_free)
                         continue;
+                    if (there != nullptr)
+                        ci->disconnectPort(to);
                     log_info("    %s: %s on %s, the pin %s reaches\n", ci->name.c_str(ctx), net->name.c_str(ctx),
                              to.c_str(ctx), other.c_str(ctx));
                     ci->disconnectPort(from);
@@ -2263,10 +2270,25 @@ void XC7Packer::pack_gt()
                        net->driver.port == port;
             };
             dict<std::tuple<IdString, IdString, IdString>, CellInfo *> syncs;
+            dict<IdString, CellInfo *> sync_of_clock;
+            // A BUFG_GT whose CEMASK and CLRMASK are both tied high ignores its
+            // CE and CLR: it shares any SYNC of its clock, as Vivado has it,
+            // so the ones that use theirs go first.
+            const IdString vcc_net = ctx->id("$PACKER_VCC_NET");
+            auto masked = [&](CellInfo *ci) {
+                NetInfo *cm = ci->getPort(ctx->id("CEMASK")), *rm = ci->getPort(ctx->id("CLRMASK"));
+                return cm != nullptr && rm != nullptr && cm->name == vcc_net && rm->name == vcc_net;
+            };
             std::vector<CellInfo *> bufgs;
             for (auto &cell : ctx->cells)
                 if (cell.second->type == id_bgt)
                     bufgs.push_back(cell.second.get());
+            std::stable_partition(bufgs.begin(), bufgs.end(), [&](CellInfo *ci) { return !masked(ci); });
+            for (auto &cell : ctx->cells) {
+                CellInfo *s = cell.second.get();
+                if (s->type == id_sync && s->getPort(id_CLK) != nullptr)
+                    sync_of_clock.emplace(s->getPort(id_CLK)->name, s);
+            }
             for (CellInfo *ci : bufgs) {
                 NetInfo *i = ci->getPort(id_I), *ce = ci->getPort(id_CE), *clr = ci->getPort(id_CLR);
                 if (i == nullptr || (ce == nullptr && clr == nullptr))
@@ -2276,8 +2298,13 @@ void XC7Packer::pack_gt()
                 auto key = std::make_tuple(i->name, ce ? ce->name : IdString(), clr ? clr->name : IdString());
                 CellInfo *sync = nullptr;
                 auto found = syncs.find(key);
+                auto shared = sync_of_clock.find(i->name);
                 if (found != syncs.end()) {
                     sync = found->second;
+                } else if (masked(ci) && shared != sync_of_clock.end()) {
+                    sync = shared->second;
+                    log_info("    %s ignores its CE and CLR: it shares BUFG_GT_SYNC %s\n", ci->name.c_str(ctx),
+                             sync->name.c_str(ctx));
                 } else {
                     sync = ctx->createCell(ctx->idf("%s$sync", ci->name.c_str(ctx)), id_sync);
                     for (IdString p : {id_CLK, id_CE, id_CLR})
@@ -2290,6 +2317,7 @@ void XC7Packer::pack_gt()
                     sync->connectPort(id_cesync, ctx->createNet(ctx->idf("%s$cesync", sync->name.c_str(ctx))));
                     sync->connectPort(id_clrsync, ctx->createNet(ctx->idf("%s$clrsync", sync->name.c_str(ctx))));
                     syncs[key] = sync;
+                    sync_of_clock.emplace(i->name, sync);
                     log_info("    BUFG_GT_SYNC %s for %s's CE and CLR\n", sync->name.c_str(ctx), ci->name.c_str(ctx));
                 }
                 ci->disconnectPort(id_CE);
