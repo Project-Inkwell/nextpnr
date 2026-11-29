@@ -225,6 +225,7 @@ struct XilinxImpl : HimbaechelAPI
     IdString x_orig_port_ids[6];
     void fixup_hold();
     void route_clocks();
+    void drop_unreachable_constants();
     IdString clock_source_port(const NetInfo *net) const;
     void name_clocks_after_ports();
 

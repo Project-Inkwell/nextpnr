@@ -603,6 +603,53 @@ void XC7Packer::pack_clocking()
     preplace_clocking();
 }
 
+// A constant on a hard-block input that no fabric route reaches (PCIE40E4's
+// MCAP_PERST*_B, which only the block's own reset logic drives) cannot be
+// routed. Vivado leaves such a pin unconnected and the block holds it; so does
+// this. A sink is reached when some wire uphill of it, within a bounded search,
+// is general routing.
+void XilinxImpl::drop_unreachable_constants()
+{
+    const pool<IdString> routing{ctx->id("NODE_PINFEED"), ctx->id("NODE_PINBOUNCE"), ctx->id("NODE_LOCAL"),
+                                 ctx->id("NODE_SINGLE"),  ctx->id("NODE_DOUBLE"),    ctx->id("NODE_HQUAD"),
+                                 ctx->id("NODE_VQUAD"),   ctx->id("NODE_HLONG"),     ctx->id("NODE_VLONG")};
+    for (IdString name : {ctx->id("$PACKER_GND_NET"), ctx->id("$PACKER_VCC_NET")}) {
+        if (!ctx->nets.count(name))
+            continue;
+        NetInfo *ni = ctx->nets.at(name).get();
+        std::vector<std::pair<CellInfo *, IdString>> unreachable;
+        for (auto &usr : ni->users) {
+            WireId sink = ctx->getNetinfoSinkWire(ni, usr, 0);
+            if (sink == WireId())
+                continue;
+            pool<WireId> seen{sink};
+            std::vector<WireId> frontier{sink};
+            bool reached = false;
+            while (!frontier.empty() && !reached && seen.size() < 4000) {
+                std::vector<WireId> next;
+                for (WireId w : frontier) {
+                    for (PipId pip : ctx->getPipsUphill(w)) {
+                        WireId src = ctx->getPipSrcWire(pip);
+                        if (seen.count(src))
+                            continue;
+                        seen.insert(src);
+                        if (routing.count(ctx->getWireType(src)))
+                            reached = true;
+                        next.push_back(src);
+                    }
+                }
+                frontier = std::move(next);
+            }
+            if (!reached && seen.size() < 4000)
+                unreachable.emplace_back(usr.cell, usr.port);
+        }
+        for (auto &[cell, port] : unreachable) {
+            log_info("    leaving %s.%s unconnected: no route reaches it\n", cell->name.c_str(ctx), port.c_str(ctx));
+            cell->disconnectPort(port);
+        }
+    }
+}
+
 void XilinxImpl::route_clocks()
 {
     log_info("Routing global clocks...\n");

@@ -1380,6 +1380,7 @@ void XilinxImpl::preRoute()
             ctx->nets.at(ctx->id("$PACKER_VCC_NET"))->constant_value = id_VCC;
         }
     }
+    drop_unreachable_constants();
     find_source_sink_locs();
     route_clocks();
     apply_prerouted();
