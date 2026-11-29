@@ -700,6 +700,7 @@ def main():
                     continue
                 if len(n.wires) > 1:
                     node_wires = []
+                    wire_states_the_intent = []
                     node_cap = 0
                     node_res = 0
                     # Add interconnect tiles first for better delay estimates in nextpnr
@@ -716,6 +717,13 @@ def main():
                             if w.index not in tt_used_wires[w.tile.tile_type()]:
                                 continue
                             node_wires.append(NodeWire(w.tile.x, w.tile.y, w.index))
+                            wire_states_the_intent.append(w.intent() not in ("INTENT_DEFAULT", "GENERIC"))
+                    # The root's intent is the node's to nextpnr. On UltraScale+
+                    # Vivado gives the intent to one wire of a node only (a quad's
+                    # BEG, a CLE output's site side), the others are INTENT_DEFAULT:
+                    # the first wire that states it leads, interconnect tiles still
+                    # first among those that do.
+                    node_wires = [nw for _, nw in sorted(zip(wire_states_the_intent, node_wires), key=lambda pair: not pair[0])]
                     if node_wires and timing_file:
                         # A node of one wire left is still timed as all of its wires
                         ch.add_node(node_wires, timing_class=timing_file.node_class([(w.tile.tile_type(), w.name()) for w in n.wires]))
