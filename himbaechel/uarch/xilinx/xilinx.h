@@ -188,6 +188,11 @@ struct XilinxImpl : HimbaechelAPI
     // downstream HDISTR->leaf mux pips are uncoded in the bitstream database).
     mutable dict<BelId, bool> bufce_reaches_leaf;
     bool bufce_can_reach_leaf(BelId bel) const;
+    // The routing wires that carry a GT channel's DRP address, data and
+    // enables into it (one or two hops uphill of those bel pins), built once.
+    mutable pool<WireId> gt_drp_inputs;
+    mutable bool gt_drp_inputs_valid = false;
+    bool is_gt_drp_input(WireId wire) const;
     bool checkPipAvail(PipId pip) const override { return !is_pip_unavail(pip); }
     bool checkPipAvailForNet(PipId pip, const NetInfo *net) const override { return !is_pip_unavail(pip); }
 

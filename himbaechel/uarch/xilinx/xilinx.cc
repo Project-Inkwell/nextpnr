@@ -433,6 +433,37 @@ void XilinxImpl::update_bram_bel(BelId bel, CellInfo *cell)
     tts.bts->cells[z] = cell;
 }
 
+bool XilinxImpl::is_gt_drp_input(WireId wire) const
+{
+    if (!gt_drp_inputs_valid) {
+        for (BelId bel : ctx->getBels()) {
+            if (ctx->getBelType(bel).str(ctx).find("GTYE4_CHANNEL") == std::string::npos)
+                continue;
+            for (IdString pin : ctx->getBelPins(bel)) {
+                const std::string &p = pin.str(ctx);
+                const bool drp_input = boost::starts_with(p, "DRPADDR") || boost::starts_with(p, "DRPDI") ||
+                                       p == "DRPEN" || p == "DRPWE";
+                if (!drp_input)
+                    continue;
+                // The bel pin's site wire, the site pin's wire above it, and the
+                // IMUXOUT node above that: whichever of them the INT_INTF pip drives.
+                WireId w = ctx->getBelPinWire(bel, pin);
+                for (int hop = 0; hop < 3 && w != WireId(); hop++) {
+                    gt_drp_inputs.insert(w);
+                    WireId up;
+                    for (PipId p_up : ctx->getPipsUphill(w)) {
+                        up = ctx->getPipSrcWire(p_up);
+                        break;
+                    }
+                    w = up;
+                }
+            }
+        }
+        gt_drp_inputs_valid = true;
+    }
+    return gt_drp_inputs.count(wire) != 0;
+}
+
 bool XilinxImpl::is_pip_unavail(PipId pip) const
 {
     const auto &pip_data = chip_pip_info(ctx->chip_info, pip);
@@ -534,6 +565,22 @@ if (cell.second->type.in(id_BUFR, id_BUFR_BUFR)) {
                     (boost::starts_with(ds, "CLK_BUFG_GT_") && boost::ends_with(ds, "_CLK_OUT") &&
                      boost::starts_with(ss, "CLK_BUFG_GT_") && from_clk_in);
             if (through_bufg)
+                return true;
+        }
+        // An UltraScale+ INT_INTF tile hands each IMUX to its block's input
+        // either directly or through a DELAYWIRE.  Vivado takes the delay where
+        // the block samples later than the fabric launches -- a PCIe core's
+        // inputs (some 700 of them in the PIO example) and a GT's DRP address,
+        // data and enables -- and without it those inputs miss hold on hardware:
+        // the CPLL calibration's DRP writes and the link come out different
+        // from build to build.  So those inputs take the DELAYWIRE.
+        if (tts == "INT_INTF_L_PCIE4" || tts == "INT_INTF_R_PCIE4" || tts == "INT_INTF_R_TERM_GT") {
+            const auto &tile_data = chip_tile_info(ctx->chip_info, pip.tile);
+            const std::string ds = IdString(tile_data.wires[pip_data.dst_wire].name).str(ctx);
+            const std::string ss = IdString(tile_data.wires[pip_data.src_wire].name).str(ctx);
+            const bool imux_straight_to_imuxout = boost::starts_with(ds, "IMUXOUT") && boost::starts_with(ss, "IMUX") &&
+                                                  !boost::starts_with(ss, "IMUXOUT");
+            if (imux_straight_to_imuxout && (tts != "INT_INTF_R_TERM_GT" || is_gt_drp_input(ctx->getPipDstWire(pip))))
                 return true;
         }
     }
