@@ -732,9 +732,16 @@ void XilinxImpl::drop_unreachable_constants()
 void XilinxImpl::route_clocks()
 {
     log_info("Routing global clocks...\n");
-    // Special pass for faster routing of global clock psuedo-net
-    for (auto &net : ctx->nets) {
-        NetInfo *clk_net = net.second.get();
+    // Special pass for faster routing of global clock psuedo-net.
+    // A BUFG_GT drives one fixed clock track, a fabric buffer may take any.
+    // The fixed ones go first, so a free one cannot take a track they need.
+    std::vector<NetInfo *> order;
+    for (auto &net : ctx->nets)
+        order.push_back(net.second.get());
+    std::stable_partition(order.begin(), order.end(), [&](NetInfo *ni) {
+        return ni->driver.cell && ni->driver.cell->type.str(ctx) == "BUFG_GT_BUFG_GT";
+    });
+    for (NetInfo *clk_net : order) {
         if (!clk_net->driver.cell)
             continue;
 

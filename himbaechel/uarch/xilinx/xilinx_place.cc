@@ -738,9 +738,41 @@ bool XilinxImpl::isBelLocationValid(BelId bel, bool explain_invalid) const
                 return false;
             if (!bufce_can_reach_leaf(bel))
                 return false;
+            if (track_held_by_bufg_gt(bel))
+                return false;
         }
     }
     return true;
+}
+
+// A BUFGCE or BUFG_GT site drives the clock track its Y names modulo 24
+// (BUFGCE_X0Y52 track 4, BUFG_GT_X0Y29 track 5).  A BUFG_GT's track is
+// fixed by its site, so a free BUFGCE keeps off the tracks placed ones hold.
+static int clock_track(const std::string &site)
+{
+    const bool drives_a_track = site.rfind("BUFGCE_X", 0) == 0 || site.rfind("BUFG_GT_X", 0) == 0;
+    const size_t y = site.rfind('Y');
+    return drives_a_track && y != std::string::npos ? std::stoi(site.substr(y + 1)) % 24 : -1;
+}
+
+bool XilinxImpl::track_held_by_bufg_gt(BelId bel) const
+{
+    const int track = clock_track(get_site_name(get_bel_site(bel)).str(ctx));
+    if (track < 0)
+        return false;
+    const IdString bufg_gt = ctx->id("BUFG_GT_BUFG_GT");
+    if (bufg_gt_bels_by_track.empty()) {
+        bufg_gt_bels_by_track.resize(24);
+        for (BelId b : ctx->getBels())
+            if (ctx->getBelType(b) == bufg_gt)
+                bufg_gt_bels_by_track.at(clock_track(get_site_name(get_bel_site(b)).str(ctx))).push_back(b);
+    }
+    for (BelId b : bufg_gt_bels_by_track.at(track)) {
+        const CellInfo *ci = ctx->getBoundBelCell(b);
+        if (ci != nullptr && ci->type == bufg_gt)
+            return true;
+    }
+    return false;
 }
 
 bool XilinxImpl::bufce_can_reach_leaf(BelId bel) const
@@ -758,10 +790,21 @@ bool XilinxImpl::bufce_can_reach_leaf(BelId bel) const
         while (!q.empty() && visited.size() < 4000) {
             WireId curr = q.front();
             q.pop();
-            const std::string wn = ctx->getWireName(curr).str(ctx);
-            if (wn.find("CLK_LEAF_SITES_") != std::string::npos && wn.find("_CLK_IN") != std::string::npos) {
-                found = true;
-                break;
+            // The first track that feeds leaves decides: every leaf it feeds
+            // must be expressible, or the sinks of some leaves cannot be reached.
+            if (ctx->getWireName(curr).str(ctx).find("CLK_HDISTR") != std::string::npos) {
+                int leaves = 0, expressible = 0;
+                for (auto pip : ctx->getPipsDownhill(curr)) {
+                    const std::string dn = ctx->getWireName(ctx->getPipDstWire(pip)).str(ctx);
+                    if (dn.find("CLK_LEAF_SITES_") == std::string::npos || dn.find("_CLK_IN") == std::string::npos)
+                        continue;
+                    ++leaves;
+                    expressible += is_pip_unavail(pip) ? 0 : 1;
+                }
+                if (leaves > 0) {
+                    found = expressible == leaves;
+                    break;
+                }
             }
             for (auto pip : ctx->getPipsDownhill(curr)) {
                 if (is_pip_unavail(pip))

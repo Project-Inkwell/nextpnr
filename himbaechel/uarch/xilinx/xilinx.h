@@ -188,6 +188,8 @@ struct XilinxImpl : HimbaechelAPI
     // downstream HDISTR->leaf mux pips are uncoded in the bitstream database).
     mutable dict<BelId, bool> bufce_reaches_leaf;
     bool bufce_can_reach_leaf(BelId bel) const;
+    bool track_held_by_bufg_gt(BelId bel) const;
+    mutable std::vector<std::vector<BelId>> bufg_gt_bels_by_track;
     // The routing wires that carry a GT channel's DRP address, data and
     // enables into it (one or two hops uphill of those bel pins), built once.
     mutable pool<WireId> gt_drp_inputs;
