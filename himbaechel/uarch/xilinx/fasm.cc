@@ -5907,11 +5907,24 @@ struct FasmBackend
                 const std::string element = usplus_element(ci->bel);
                 if (ci->params.empty())
                     out << element << ".USED" << std::endl;
+                // Which reference clock pins of a channel carry a clock, as
+                // Vivado states it (mgtrefclk1_USED TRUE for the PCIe core's
+                // clock on GTREFCLK1): a pin tied to a constant carries none.
+                if (ci->type.str(ctx) == "GTYE4_CHANNEL_GTYE4_CHANNEL") {
+                    auto carries_clock = [&](const char *port) {
+                        const NetInfo *net = ci->getPort(ctx->id(port));
+                        return net != nullptr && net->driver.cell != nullptr && !usplus_constant(net);
+                    };
+                    out << element << ".mgtrefclk0_USED." << (carries_clock("GTREFCLK0") ? "TRUE" : "FALSE") << std::endl;
+                    out << element << ".mgtrefclk1_USED." << (carries_clock("GTREFCLK1") ? "TRUE" : "FALSE") << std::endl;
+                    for (const char *other : {"northrefclk0", "northrefclk1", "southrefclk0", "southrefclk1"})
+                        out << element << "." << other << "_USED.FALSE" << std::endl;
+                }
                 for (auto &param : ci->params) {
                     const std::string name = param.first.str(ctx);
                     const Property &value = param.second;
                     if (value.is_string) {
-                        out << element << "." << name << "." << value.as_string() << std::endl;
+                        out << element << "." << name << "." << usplus_real(value.as_string()) << std::endl;
                     } else if (value.str.size() == 32 && !boost::starts_with(name, "RX_DFE_KL_CFG2") &&
                                !boost::starts_with(name, "ACJTAG_") && !boost::starts_with(name, "RXPRBS_")) {
                         // Yosys encodes Verilog integer parameters (e.g. TX_DATA_WIDTH(20),
@@ -5930,6 +5943,20 @@ struct FasmBackend
                 }
             }
         }
+    }
+
+    // A real parameter as Vivado's sites.txt states it: Yosys writes a real
+    // with six decimals (TX_PROGDIV_CFG 10.000000), Vivado with as few as it
+    // needs and at least one (10.0, 16.5). Any other text is left alone.
+    static std::string usplus_real(const std::string &text)
+    {
+        static const std::regex real("^-?[0-9]+\\.[0-9]+$");
+        if (!std::regex_match(text, real))
+            return text;
+        std::string out = text;
+        while (out.back() == '0' && out[out.size() - 2] != '.')
+            out.pop_back();
+        return out;
     }
 
     // Whether a net is a constant's.
