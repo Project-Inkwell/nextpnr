@@ -781,6 +781,32 @@ void XilinxImpl::route_clocks()
         log_info("    routing clock '%s'\n", clk_net->name.c_str(ctx));
         ctx->bindWire(ctx->getNetinfoSourceWire(clk_net), clk_net, STRENGTH_LOCKED);
 
+        // A BUFG_GT clock that reaches more than one clock region (sixty rows each) and does not come from a GT
+        // channel's own clock outputs goes from its horizontal route to a root, and through a row buffer into
+        // every region: its own region's track taken straight from the buffer gets the clock far earlier than the
+        // regions behind the vertical spine. A PCIe core's DRP clock (from a reference clock's ODIV2) is one. The
+        // clocks a channel's TXOUTCLK drives stay on their direct tracks: rooted, they made the CPLL calibration
+        // fail now and then (seeds 3, 6, 10 of the PCIe example).
+        pool<int> regions;
+        for (auto &usr : clk_net->users)
+            if (usr.cell->bel != BelId())
+                regions.insert(tile_extra_data(usr.cell->bel.tile)->tile_y / 60);
+        auto from_a_channel = [&]() {
+            const NetInfo *in = clk_net->driver.cell->getPort(id_I);
+            return in != nullptr && in->driver.cell != nullptr &&
+                   in->driver.cell->type.str(ctx).find("GTYE4_CHANNEL") != std::string::npos;
+        };
+        const bool through_a_root =
+                clk_net->driver.cell->type.str(ctx) == "BUFG_GT_BUFG_GT" && regions.size() > 1 && !from_a_channel();
+        auto straight_onto_a_track = [&](PipId pip) {
+            const std::string src = ctx->getWireName(ctx->getPipSrcWire(pip)).str(ctx);
+            const std::string dst = ctx->getWireName(ctx->getPipDstWire(pip)).str(ctx);
+            return src.find("CLK_BUFG_GT_WITH_OPTINVS") != std::string::npos &&
+                   dst.find("CLK_HDISTR") != std::string::npos;
+        };
+        if (through_a_root)
+            log_info("        reaches %d clock regions: through a root\n", int(regions.size()));
+
         for (auto &usr : clk_net->users) {
             std::queue<WireId> visit;
             dict<WireId, PipId> backtrace;
@@ -805,6 +831,8 @@ void XilinxImpl::route_clocks()
                 }
                 for (auto uh : ctx->getPipsUphill(curr)) {
                     if (!ctx->checkPipAvail(uh))
+                        continue;
+                    if (through_a_root && straight_onto_a_track(uh))
                         continue;
                     WireId src = ctx->getPipSrcWire(uh);
                     if (backtrace.count(src))
