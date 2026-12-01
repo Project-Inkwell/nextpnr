@@ -243,8 +243,8 @@ struct SlgImpl : HimbaechelAPI
     {
         po::options_description specific("SLG47910 specific options");
         specific.add_options()("pins", po::value<std::string>(),
-                               "pin file: `set_io <port> GPIO<n>|<row> <col>|OSC_CTRL_EN|<PLL control>|PLL_LOCK|OSC_READY`, "
-                               "`set_clk <port> W0|W1|N0|N1`");
+                               "pin file (PCF): `set_io [-nowarn] <port> GPIO<n>|RBB_<row>_<col>|W0|W1|N0|N1|OSC_CTRL_EN|"
+                               "<PLL control>|PLL_LOCK|OSC_READY|<BRAM pin>`, `set_frequency <net> <MHz>`");
         specific.add_options()("speed", po::value<std::string>(),
                                "the speed grade, a condition the vendor times under (its builds' when not given)");
         specific.add_options()("placement", po::value<std::string>(), "where to write the placement, as JSON");
@@ -339,6 +339,12 @@ struct SlgImpl : HimbaechelAPI
         return bel;
     }
 
+    // The pin file is a PCF, as nextpnr's iCE40 reads it:
+    //   set_io [-nowarn] <port> <pin>
+    //   set_frequency <net> <MHz>
+    // <pin> is a GPIO (GPIO<n>), any pad by the vendor's name (RBB_<row>_<col>), a clock input (W0, W1,
+    // N0, N1), the oscillator's enable (OSC_CTRL_EN), a PLL control or status, or a BRAM pin or clock.
+    // A port the design has not is a warning, none with -nowarn: a board's pin file may name them all.
     void read_pins()
     {
         if (!ctx->args.options.count("pins"))
@@ -350,70 +356,106 @@ struct SlgImpl : HimbaechelAPI
         std::string line;
         int lineno = 0;
         std::set<std::tuple<int, int, int>> taken; // (row, col, output): -1 a whole pad
+        std::set<std::string> ports;
         while (std::getline(f, line)) {
             lineno++;
             line = line.substr(0, line.find('#'));
             std::istringstream in(line);
-            std::string keyword, port, where;
-            if (!(in >> keyword))
+            std::vector<std::string> words;
+            for (std::string w; in >> w;)
+                words.push_back(w);
+            if (words.empty())
                 continue;
             std::string at = path + ":" + std::to_string(lineno);
-            if (!(in >> port >> where))
-                log_error("slg47910: %s: expected `%s <port> <where>`\n", at.c_str(), keyword.c_str());
+            const std::string &cmd = words[0];
+            if (cmd == "set_frequency") {
+                char *end = nullptr;
+                float mhz = words.size() == 3 ? strtof(words[2].c_str(), &end) : 0;
+                if (words.size() != 3 || end == words[2].c_str() || *end != 0 || mhz <= 0)
+                    log_error("slg47910: %s: expected `set_frequency <net> <MHz>`\n", at.c_str());
+                ctx->addClock(ctx->id(words[1]), mhz);
+                continue;
+            }
+            if (cmd == "set_clk")
+                log_error("slg47910: %s: set_clk is `set_io <port> %s` now (PCF)\n", at.c_str(),
+                          words.size() > 2 ? words[2].c_str() : "W0");
+            if (cmd != "set_io")
+                log_error("slg47910: %s: expected set_io or set_frequency\n", at.c_str());
+            size_t i = 1;
+            bool nowarn = false;
+            for (; i < words.size() && words[i][0] == '-'; i++) {
+                if (words[i] == "-nowarn")
+                    nowarn = true;
+                else if (words[i] == "-pullup" && i + 1 < words.size() && (words[i + 1] == "no" || words[i + 1] == "0"))
+                    i++;
+                else if (words[i] == "-pullup" || words[i] == "-pullup_resistor")
+                    log_error("slg47910: %s: %s: pull-ups are not supported\n", at.c_str(), words[i].c_str());
+                else
+                    log_warning("slg47910: %s: ignoring %s\n", at.c_str(), words[i].c_str());
+            }
+            if (words.size() - i == 3 && isdigit(words[i + 1][0]) && isdigit(words[i + 2][0]))
+                log_error("slg47910: %s: a pad by its row and column is RBB_%s_%s now\n", at.c_str(),
+                          words[i + 1].c_str(), words[i + 2].c_str());
+            if (words.size() - i != 2)
+                log_error("slg47910: %s: expected `set_io [-nowarn] <port> <pin>`\n", at.c_str());
+            std::string port = words[i], where = words[i + 1];
             for (auto &c : where)
                 c = toupper(c);
-            if (keyword == "set_clk") {
+            if (!ctx->ports.count(ctx->id(port)) || !ctx->ports.at(ctx->id(port)).net) {
+                if (!nowarn)
+                    log_warning("slg47910: %s: the design has no port %s\n", at.c_str(), port.c_str());
+                continue;
+            }
+            if (!ports.insert(port).second)
+                log_error("slg47910: %s: %s is constrained twice\n", at.c_str(), port.c_str());
+            if (clock_tokens().count(where)) {
                 // E0 and E1 take back a clock the fabric makes (pack_fabric_clocks)
-                if (!clock_tokens().count(where) || where[0] == 'E')
+                if (where[0] == 'E')
                     log_error("slg47910: %s: no clock input %s (W0, W1, N0 or N1)\n", at.c_str(), where.c_str());
                 clock_ports[port] = where;
-            } else if (keyword == "set_io") {
-                int row, col;
-                if (where.rfind("BRAM", 0) == 0)
-                    bram_blocks.insert(where[4] == '_' ? where[5] : where[4] < '4' ? 'N' : 'S');
-                if (where.rfind("BRAM", 0) == 0 && isdigit(where[4]))
-                    bram_slices.insert(where[4] - '0');
-                auto bclk = bram_clock_names().find(where);
-                if (bclk != bram_clock_names().end()) {
-                    if (!taken.insert({-1, bclk->second, 0}).second)
-                        log_error("slg47910: %s: %s taken twice\n", at.c_str(), where.c_str());
-                    bram_clock_ports.push_back({port, bclk->second});
-                    continue;
-                }
-                auto gpio = gpio_names().find(where);
-                auto control = control_names().find(where);
-                if (control != control_names().end()) {
-                    const Control &c = control->second;
-                    if (!taken.insert({c.row, c.col, c.out}).second || taken.count({c.row, c.col, -1}))
-                        log_error("slg47910: %s: %s taken twice\n", at.c_str(), where.c_str());
-                    control_ports[port] = c;
-                    continue;
-                }
-                auto status = status_names().find(where);
-                if (status != status_names().end()) {
-                    // a pad's input, beside whatever drives its outputs (2 + the input)
-                    const Control &c = status->second;
-                    if (!taken.insert({c.row, c.col, 2 + c.out}).second)
-                        log_error("slg47910: %s: %s taken twice\n", at.c_str(), where.c_str());
-                    status_ports[port] = c;
-                    continue;
-                }
-                if (where == "OSC_CTRL_EN")
-                    row = 0, col = 25;
-                else if (gpio != gpio_names().end())
-                    row = gpio->second.first, col = gpio->second.second;
-                else {
-                    char *end = nullptr;
-                    row = int(strtol(where.c_str(), &end, 10));
-                    if (end == where.c_str() || *end != 0 || !(in >> col))
-                        log_error("slg47910: %s: %s is no GPIO name, nor a row and a column\n", at.c_str(),
-                                  where.c_str());
-                }
-                if (!taken.insert({row, col, -1}).second || taken.count({row, col, 0}) || taken.count({row, col, 1}))
-                    log_error("slg47910: %s: pad (%d,%d) taken twice\n", at.c_str(), row, col);
-                io_bels[port] = iob_at(row, col, at);
-            } else
-                log_error("slg47910: %s: expected set_io or set_clk\n", at.c_str());
+                continue;
+            }
+            int row, col;
+            if (where.rfind("BRAM", 0) == 0)
+                bram_blocks.insert(where[4] == '_' ? where[5] : where[4] < '4' ? 'N' : 'S');
+            if (where.rfind("BRAM", 0) == 0 && isdigit(where[4]))
+                bram_slices.insert(where[4] - '0');
+            auto bclk = bram_clock_names().find(where);
+            if (bclk != bram_clock_names().end()) {
+                if (!taken.insert({-1, bclk->second, 0}).second)
+                    log_error("slg47910: %s: %s taken twice\n", at.c_str(), where.c_str());
+                bram_clock_ports.push_back({port, bclk->second});
+                continue;
+            }
+            auto gpio = gpio_names().find(where);
+            auto control = control_names().find(where);
+            if (control != control_names().end()) {
+                const Control &c = control->second;
+                if (!taken.insert({c.row, c.col, c.out}).second || taken.count({c.row, c.col, -1}))
+                    log_error("slg47910: %s: %s taken twice\n", at.c_str(), where.c_str());
+                control_ports[port] = c;
+                continue;
+            }
+            auto status = status_names().find(where);
+            if (status != status_names().end()) {
+                // a pad's input, beside whatever drives its outputs (2 + the input)
+                const Control &c = status->second;
+                if (!taken.insert({c.row, c.col, 2 + c.out}).second)
+                    log_error("slg47910: %s: %s taken twice\n", at.c_str(), where.c_str());
+                status_ports[port] = c;
+                continue;
+            }
+            char extra;
+            if (where == "OSC_CTRL_EN")
+                row = 0, col = 25;
+            else if (gpio != gpio_names().end())
+                row = gpio->second.first, col = gpio->second.second;
+            else if (sscanf(where.c_str(), "RBB_%d_%d%c", &row, &col, &extra) != 2)
+                log_error("slg47910: %s: no pin %s (GPIO<n>, RBB_<row>_<col>, W0, ...)\n", at.c_str(),
+                          where.c_str());
+            if (!taken.insert({row, col, -1}).second || taken.count({row, col, 0}) || taken.count({row, col, 1}))
+                log_error("slg47910: %s: pad (%d,%d) taken twice\n", at.c_str(), row, col);
+            io_bels[port] = iob_at(row, col, at);
         }
     }
 
