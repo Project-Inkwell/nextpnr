@@ -781,23 +781,31 @@ void XilinxImpl::route_clocks()
         log_info("    routing clock '%s'\n", clk_net->name.c_str(ctx));
         ctx->bindWire(ctx->getNetinfoSourceWire(clk_net), clk_net, STRENGTH_LOCKED);
 
-        // A BUFG_GT clock that reaches more than one clock region (sixty rows each) and does not come from a GT
-        // channel's own clock outputs goes from its horizontal route to a root, and through a row buffer into
-        // every region: its own region's track taken straight from the buffer gets the clock far earlier than the
-        // regions behind the vertical spine. A PCIe core's DRP clock (from a reference clock's ODIV2) is one. The
-        // clocks a channel's TXOUTCLK drives stay on their direct tracks: rooted, they made the CPLL calibration
-        // fail now and then (seeds 3, 6, 10 of the PCIe example).
+        // A BUFG_GT clock that reaches more than one clock region (sixty rows each) goes from its horizontal
+        // route to a root, and through a row buffer into every region: its own region's track taken straight from
+        // the buffer gets the clock far earlier than the regions behind the vertical spine. A PCIe core's DRP clock
+        // (from a reference clock's ODIV2) is one, and the CPLL calibration's TXOUTCLK monitor, whose frequency
+        // counter split across two regions miscounted (seed 39 of the PCIe example). The clocks a channel's
+        // TXOUTCLK drives into the PCIe block or the channel itself stay on their direct tracks: rooted, they made
+        // the CPLL calibration fail now and then (seeds 3, 6, 10).
         pool<int> regions;
         for (auto &usr : clk_net->users)
             if (usr.cell->bel != BelId())
                 regions.insert(tile_extra_data(usr.cell->bel.tile)->tile_y / 60);
-        auto from_a_channel = [&]() {
+        auto into_the_hard_blocks = [&]() {
             const NetInfo *in = clk_net->driver.cell->getPort(id_I);
-            return in != nullptr && in->driver.cell != nullptr &&
-                   in->driver.cell->type.str(ctx).find("GTYE4_CHANNEL") != std::string::npos;
+            if (in == nullptr || in->driver.cell == nullptr ||
+                in->driver.cell->type.str(ctx).find("GTYE4_CHANNEL") == std::string::npos)
+                return false;
+            for (auto &usr : clk_net->users) {
+                const std::string type = usr.cell->type.str(ctx);
+                if (type.find("PCIE40E4") != std::string::npos || type.find("GTYE4_CHANNEL") != std::string::npos)
+                    return true;
+            }
+            return false;
         };
-        const bool through_a_root =
-                clk_net->driver.cell->type.str(ctx) == "BUFG_GT_BUFG_GT" && regions.size() > 1 && !from_a_channel();
+        const bool through_a_root = clk_net->driver.cell->type.str(ctx) == "BUFG_GT_BUFG_GT" && regions.size() > 1 &&
+                                    !into_the_hard_blocks();
         auto straight_onto_a_track = [&](PipId pip) {
             const std::string src = ctx->getWireName(ctx->getPipSrcWire(pip)).str(ctx);
             const std::string dst = ctx->getWireName(ctx->getPipDstWire(pip)).str(ctx);
