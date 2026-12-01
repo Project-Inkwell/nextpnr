@@ -5593,15 +5593,15 @@ struct FasmBackend
     }
 
     // What Vivado sets in a site a net passes through, by the site's type
-    // (its sites.txt for a site no cell is in): a clock's leaf and row
-    // buffers their test delay's first value, an HD bank's output register
-    // its bypass.
-    void write_usplus_passed(PipId pip)
+    // (its sites.txt for a site no cell is in): a clock's leaf buffers their
+    // test delay's first value, an HD bank's output register its bypass, a
+    // row buffer its delay tap.
+    void write_usplus_passed(const NetInfo *ni, PipId pip)
     {
         static const std::vector<std::pair<std::string, std::vector<std::string>>> passed = {
                 {"BUFCE_LEAF", {"LCLK_TEST_DELAY.DELAY.VAL0"}},
-                {"BUFCE_ROW_FSR", {"BUFCE.CE_TYPE.SYNC", "GCLK_TEST_DELAY.DELAY.VAL0"}},
-                {"BUFCE_ROW", {"BUFCE.CE_TYPE.SYNC", "GCLK_TEST_DELAY.DELAY.VAL0"}},
+                {"BUFCE_ROW_FSR", {"BUFCE.CE_TYPE.SYNC"}},
+                {"BUFCE_ROW", {"BUFCE.CE_TYPE.SYNC"}},
                 {"HDIOLOGIC_M", {"OPFF.BYPASS.BYPASS"}},
                 {"HDIOLOGIC_S", {"OPFF.BYPASS.BYPASS"}},
         };
@@ -5612,13 +5612,37 @@ struct FasmBackend
         int site = BelSiteKey::unpack(extra_data.site_key).site;
         const auto &site_data = uarch->tile_extra_data(pip.tile)->sites[site];
         std::string type = IdString(site_data.variants[0]).str(ctx);
+        auto write = [&](const std::string &setting) {
+            out << stringf("%s.%s_X%d.%s", uarch->tile_name(pip.tile).c_str(), type.c_str(), site, setting.c_str()) << std::endl;
+        };
         for (auto &entry : passed) {
             if (entry.first != type)
                 continue;
             for (auto &setting : entry.second)
-                out << stringf("%s.%s_X%d.%s", uarch->tile_name(pip.tile).c_str(), type.c_str(), site, setting.c_str())
-                    << std::endl;
+                write(setting);
         }
+        if (type == "BUFCE_ROW_FSR" || type == "BUFCE_ROW")
+            write("GCLK_TEST_DELAY.DELAY." + row_buffer_tap(ni, pip));
+    }
+
+    // A row buffer's delay tap (VAL0 to VAL7), which Vivado sets to even out a
+    // clock's skew across its clock regions. A row buffer that takes the clock
+    // from the vertical spine below it (an even CMT_DRVR_TRI_ESD), in the
+    // root's region or above it, gets one tap: Vivado's choice most often
+    // (the k2-rowdelay corpus, and its PCIe example's GT clocks), as the clock
+    // reaches the regions below the root later. One coming down from above, and
+    // any other, gets none.
+    std::string row_buffer_tap(const NetInfo *ni, PipId through)
+    {
+        auto into = ni->wires.find(ctx->getPipSrcWire(through));
+        if (into == ni->wires.end() || into->second.pip == PipId())
+            return "VAL0";
+        const auto &pd = chip_pip_info(ctx->chip_info, into->second.pip);
+        std::string from = IdString(chip_tile_info(ctx->chip_info, into->second.pip.tile).wires[pd.src_wire].name).str(ctx);
+        const std::string esd = "CLK_CMT_DRVR_TRI_ESD_";
+        if (from.compare(0, esd.size(), esd) != 0)
+            return "VAL0";
+        return std::stoi(from.substr(esd.size())) % 2 == 0 ? "VAL1" : "VAL0";
     }
 
     // A wire (node) a net takes through `taken` is driven from that pip's
@@ -5664,7 +5688,7 @@ struct FasmBackend
                 if (pd.flags == PIP_TILE_ROUTING) {
                     out << uarch->tile_name(pip.tile) << "." << IdString(tile.wires[pd.dst_wire].name).str(ctx) << "."
                         << IdString(tile.wires[pd.src_wire].name).str(ctx) << std::endl;
-                    write_usplus_passed(pip);
+                    write_usplus_passed(ni, pip);
                     write_usplus_undriven(w.first, pip);
                 } else if (pd.flags == PIP_SITE_INTERNAL) {
                     const std::string bel = IdString(extra_data.bel_name).str(ctx);
