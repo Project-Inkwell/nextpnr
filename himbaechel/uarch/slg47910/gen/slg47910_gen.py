@@ -80,6 +80,21 @@ def cells(chip, grade, arcs):
     for pin in ("D", "CE", "R"):
         ff.add_setup_hold("CLK", pin, ClockEdge.RISING, value(f["SETUP"]), TimingValue(0))
     ff.add_clock_out("CLK", "Q", ClockEdge.RISING, value(f["CLK_Q"]))
+    ram = chip.timing.add_cell_variant(grade, "SLG_RAM")
+    ram_comb = value(arcs["LUT_M"]["I0"])
+    for pin in ("WE", "A_XI", "B_XI", "C_XI", "D_XI"):
+        ram.add_setup_hold("CLK", pin, ClockEdge.RISING, value(f["SETUP"]), TimingValue(0))
+    for sl_name in ("A", "B", "C", "D"):
+        for k in range(5):
+            pin = f"{sl_name}_I{k}"
+            ram.add_setup_hold("CLK", pin, ClockEdge.RISING, value(f["SETUP"]), TimingValue(0))
+            for out in ("O_D", "O_C", "OMUX_A", "OMUX_B", "OMUX_C"):
+                ram.add_comb_arc(pin, out, ram_comb)
+    for pin in ("A_XI", "B_XI", "C_XI"):
+        for out in ("OMUX_A", "OMUX_B", "OMUX_C"):
+            ram.add_comb_arc(pin, out, ram_comb)
+    for out in ("O_D", "O_C", "OMUX_A", "OMUX_B", "OMUX_C"):
+        ram.add_clock_out("CLK", out, ClockEdge.RISING, value(f["CLK_Q"]))
 
 
 def main():
@@ -202,7 +217,8 @@ def main():
     # logic is a logic site (its own way into its I4 pins is the bitstream
     # tools').
     site_at = {(s["sx"], s["sy"]): (s["x"], s["y"]) for s in sites if s["type"] == "L0"}
-    memory = {(s["x"], s["y"]) for s in db["sites"] if s["type"] == "L1"}
+    l1_pins = {(s["x"], s["y"]): {p["name"]: p for p in s["pins"]} for s in db["sites"] if s["type"] == "L1"}
+    memory = set(l1_pins)
     for s in sites:
         x, y = s["x"], s["y"]
         tt = by_tile[(x, y)]
@@ -336,6 +352,32 @@ def main():
             tt.add_bel_pin(mux, "S", sel, PinType.INPUT)
             tt.add_bel_pin(mux, "O", name, PinType.OUTPUT)
             pip(tt, name, local(x, y, pins[f"O{27 + 3 * sl}"]["node"]), "XMUX")
+        # Distributed RAM on memory (L1 / RBB6M) sites: one site-wide SLG_RAM bel
+        # taking WCLK on CLK, WE from the site's I4 pool, A0-A3/DPRA0-3 on the
+        # L1 site's fixed physical address pins (RAMI*), A4/DPRA4 on LUTI*_4,
+        # D/A5/A6/DPRA5 on XI*, and outputs on LUTO2/3 or F7A/F7C/F8.
+        if (x, y) in memory:
+            mp = l1_pins[(x, y)]
+            tt.create_wire("RAM_WE", "RAM_WE")
+            for j in range(4):
+                pip(tt, local(x, y, pins[f"I{j * 6 + 4}"]["node"]), "RAM_WE", "MUX")
+            ram = tt.create_bel("RAM", "SLG_RAM", z=24)
+            ram.flags |= BEL_FLAG_MEMORY
+            tt.add_bel_pin(ram, "CLK", "CLK", PinType.INPUT)
+            tt.add_bel_pin(ram, "WE", "RAM_WE", PinType.INPUT)
+            for sl, sl_name in enumerate(("A", "B", "C", "D")):
+                for k in range(4):
+                    rw = f"RAMI{sl}_{k}"
+                    tt.create_wire(rw, "LUTI")
+                    pip(tt, local(x, y, mp[f"I{sl * 6 + k}"]["node"]), rw, "MUX")
+                    tt.add_bel_pin(ram, f"{sl_name}_I{k}", rw, PinType.INPUT)
+                tt.add_bel_pin(ram, f"{sl_name}_I4", f"LUTI{sl}_4", PinType.INPUT)
+                tt.add_bel_pin(ram, f"{sl_name}_XI", f"XI{sl}", PinType.INPUT)
+            tt.add_bel_pin(ram, "O_D", "LUTO3", PinType.OUTPUT)
+            tt.add_bel_pin(ram, "O_C", "LUTO2", PinType.OUTPUT)
+            tt.add_bel_pin(ram, "OMUX_A", "F7A", PinType.OUTPUT)
+            tt.add_bel_pin(ram, "OMUX_B", "F8", PinType.OUTPUT)
+            tt.add_bel_pin(ram, "OMUX_C", "F7C", PinType.OUTPUT)
         # the global clock: one pip from each pad's wire
         for token, pad in clock_pads.items():
             alias = f"@0_0_{pad}"

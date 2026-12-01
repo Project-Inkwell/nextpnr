@@ -57,6 +57,7 @@ constexpr int CARRY_Z = 8;   // and its bit of the carry chain 8 above
 constexpr int OFF_Z = 12;    // and its second flip-flop (OXQ) 12 above
 constexpr int MUXF_Z = 16;   // the site's F7A, F7C and F8 (gen)
 constexpr int LUTL_Z = 20;   // a slice's lower half, a LUT of its own
+constexpr int RAM_Z = 24;    // distributed RAM on a memory (L1 / RBB6M) site
 // The slice whose XI selects each wide mux, and whose xMUX pin it leaves by.
 constexpr int MUXF_SLICE[3] = {0, 2, 1};
 constexpr int CLKIN_Z = 100; // W0, N0, N1, W1, E0, E1
@@ -71,6 +72,18 @@ const std::map<std::string, std::pair<int, int>> &gpio_names()
             {"GPIO15", {31, 8}},  {"GPIO16", {31, 6}},  {"GPIO17", {31, 5}},  {"GPIO18", {31, 4}},
     };
     return t;
+}
+
+int gpio_index(int row, int col)
+{
+    static const std::map<std::pair<int, int>, int> by_loc = [] {
+        std::map<std::pair<int, int>, int> m;
+        for (auto &[name, rc] : gpio_names())
+            m[rc] = std::stoi(name.substr(4));
+        return m;
+    }();
+    auto it = by_loc.find({row, col});
+    return it == by_loc.end() ? -1 : it->second;
 }
 
 // The chip's own inputs the fabric drives through a pad's two outputs, by the
@@ -243,8 +256,9 @@ struct SlgImpl : HimbaechelAPI
     {
         po::options_description specific("SLG47910 specific options");
         specific.add_options()("pins", po::value<std::string>(),
-                               "pin file (PCF): `set_io [-nowarn] <port> GPIO<n>|RBB_<row>_<col>|W0|W1|N0|N1|OSC_CTRL_EN|"
-                               "<PLL control>|PLL_LOCK|OSC_READY|<BRAM pin>`, `set_frequency <net> <MHz>`");
+                               "pin file (PCF): `set_io [-nowarn] [-pullup no|yes|1x|2x] [-pullup_resistor 1x|2x] "
+                               "[-drive 1x|2x] [-open_drain|-push_pull] <port> GPIO<n>|RBB_<row>_<col>|W0|W1|N0|N1|"
+                               "OSC_CTRL_EN|<PLL control>|PLL_LOCK|OSC_READY|<BRAM pin>`, `set_frequency <net> <MHz>`");
         specific.add_options()("speed", po::value<std::string>(),
                                "the speed grade, a condition the vendor times under (its builds' when not given)");
         specific.add_options()("placement", po::value<std::string>(), "where to write the placement, as JSON");
@@ -308,6 +322,14 @@ struct SlgImpl : HimbaechelAPI
 
     // ---- packing ----
 
+    struct IoConfig
+    {
+        int pullup = -1;     // -1 default (1x), 0 Hi-Z, 1 1x pull-up, 2 2x pull-up
+        int drive = -1;      // -1 default (1x), 0 1x, 1 2x
+        int open_drain = -1; // -1 default (push-pull), 0 push-pull, 1 open-drain
+        bool any() const { return pullup >= 0 || drive >= 0 || open_drain >= 0; }
+    };
+    std::map<int, IoConfig> gpio_configs; // GPIO index 0..18 -> electrical config
     std::map<std::string, BelId> io_bels;
     std::map<std::string, std::string> clock_ports; // port -> token
     std::map<std::string, Control> control_ports;    // port -> the chip input it drives
@@ -381,24 +403,76 @@ struct SlgImpl : HimbaechelAPI
                           words.size() > 2 ? words[2].c_str() : "W0");
             if (cmd != "set_io")
                 log_error("slg47910: %s: expected set_io or set_frequency\n", at.c_str());
-            size_t i = 1;
             bool nowarn = false;
-            for (; i < words.size() && words[i][0] == '-'; i++) {
-                if (words[i] == "-nowarn")
+            IoConfig iocfg;
+            int pullup_res = -1;
+            auto lower_str = [](std::string s) {
+                for (auto &c : s)
+                    c = tolower(c);
+                return s;
+            };
+            std::vector<std::string> pos;
+            for (size_t i = 1; i < words.size(); i++) {
+                if (words[i][0] != '-') {
+                    pos.push_back(words[i]);
+                    continue;
+                }
+                if (words[i] == "-nowarn") {
                     nowarn = true;
-                else if (words[i] == "-pullup" && i + 1 < words.size() && (words[i + 1] == "no" || words[i + 1] == "0"))
-                    i++;
-                else if (words[i] == "-pullup" || words[i] == "-pullup_resistor")
-                    log_error("slg47910: %s: %s: pull-ups are not supported\n", at.c_str(), words[i].c_str());
-                else
+                } else if (words[i] == "-open_drain") {
+                    iocfg.open_drain = 1;
+                } else if (words[i] == "-push_pull") {
+                    iocfg.open_drain = 0;
+                } else if (words[i] == "-pullup") {
+                    if (i + 1 >= words.size())
+                        log_error("slg47910: %s: -pullup needs an argument (no|yes|1x|2x)\n", at.c_str());
+                    std::string v = lower_str(words[++i]);
+                    if (v == "no" || v == "0" || v == "off" || v == "none" || v == "hiz" || v == "hi-z")
+                        iocfg.pullup = 0;
+                    else if (v == "yes" || v == "1" || v == "1x")
+                        iocfg.pullup = 1;
+                    else if (v == "2x")
+                        iocfg.pullup = 2;
+                    else
+                        log_error("slg47910: %s: unknown -pullup value %s (expected no|yes|1x|2x)\n", at.c_str(),
+                                  words[i].c_str());
+                } else if (words[i] == "-pullup_resistor") {
+                    if (i + 1 >= words.size())
+                        log_error("slg47910: %s: -pullup_resistor needs an argument (1x|2x)\n", at.c_str());
+                    std::string v = lower_str(words[++i]);
+                    if (v == "1x" || v == "1")
+                        pullup_res = 1;
+                    else if (v == "2x" || v == "2")
+                        pullup_res = 2;
+                    else
+                        log_error("slg47910: %s: unknown -pullup_resistor value %s (expected 1x|2x)\n", at.c_str(),
+                                  words[i].c_str());
+                } else if (words[i] == "-drive") {
+                    if (i + 1 >= words.size())
+                        log_error("slg47910: %s: -drive needs an argument (1x|2x)\n", at.c_str());
+                    std::string v = lower_str(words[++i]);
+                    if (v == "1x" || v == "1")
+                        iocfg.drive = 0;
+                    else if (v == "2x" || v == "2")
+                        iocfg.drive = 1;
+                    else
+                        log_error("slg47910: %s: unknown -drive value %s (expected 1x|2x)\n", at.c_str(),
+                                  words[i].c_str());
+                } else {
                     log_warning("slg47910: %s: ignoring %s\n", at.c_str(), words[i].c_str());
+                }
             }
-            if (words.size() - i == 3 && isdigit(words[i + 1][0]) && isdigit(words[i + 2][0]))
+            if (pullup_res >= 0) {
+                if (iocfg.pullup == 0)
+                    log_error("slg47910: %s: -pullup_resistor cannot be combined with -pullup no\n", at.c_str());
+                iocfg.pullup = pullup_res;
+            }
+            if (pos.size() == 3 && isdigit(pos[1][0]) && isdigit(pos[2][0]))
                 log_error("slg47910: %s: a pad by its row and column is RBB_%s_%s now\n", at.c_str(),
-                          words[i + 1].c_str(), words[i + 2].c_str());
-            if (words.size() - i != 2)
-                log_error("slg47910: %s: expected `set_io [-nowarn] <port> <pin>`\n", at.c_str());
-            std::string port = words[i], where = words[i + 1];
+                          pos[1].c_str(), pos[2].c_str());
+            if (pos.size() != 2)
+                log_error("slg47910: %s: expected `set_io [options] <port> <pin>`\n", at.c_str());
+            std::string port = pos[0], where = pos[1];
             for (auto &c : where)
                 c = toupper(c);
             if (!ctx->ports.count(ctx->id(port)) || !ctx->ports.at(ctx->id(port)).net) {
@@ -408,7 +482,13 @@ struct SlgImpl : HimbaechelAPI
             }
             if (!ports.insert(port).second)
                 log_error("slg47910: %s: %s is constrained twice\n", at.c_str(), port.c_str());
+            auto check_no_iocfg = [&]() {
+                if (iocfg.any())
+                    log_error("slg47910: %s: electrical options (-pullup/-drive/-open_drain) only apply to GPIO0-18, not %s\n",
+                              at.c_str(), where.c_str());
+            };
             if (clock_tokens().count(where)) {
+                check_no_iocfg();
                 // E0 and E1 take back a clock the fabric makes (pack_fabric_clocks)
                 if (where[0] == 'E')
                     log_error("slg47910: %s: no clock input %s (W0, W1, N0 or N1)\n", at.c_str(), where.c_str());
@@ -422,6 +502,7 @@ struct SlgImpl : HimbaechelAPI
                 bram_slices.insert(where[4] - '0');
             auto bclk = bram_clock_names().find(where);
             if (bclk != bram_clock_names().end()) {
+                check_no_iocfg();
                 if (!taken.insert({-1, bclk->second, 0}).second)
                     log_error("slg47910: %s: %s taken twice\n", at.c_str(), where.c_str());
                 bram_clock_ports.push_back({port, bclk->second});
@@ -430,6 +511,7 @@ struct SlgImpl : HimbaechelAPI
             auto gpio = gpio_names().find(where);
             auto control = control_names().find(where);
             if (control != control_names().end()) {
+                check_no_iocfg();
                 const Control &c = control->second;
                 if (!taken.insert({c.row, c.col, c.out}).second || taken.count({c.row, c.col, -1}))
                     log_error("slg47910: %s: %s taken twice\n", at.c_str(), where.c_str());
@@ -438,6 +520,7 @@ struct SlgImpl : HimbaechelAPI
             }
             auto status = status_names().find(where);
             if (status != status_names().end()) {
+                check_no_iocfg();
                 // a pad's input, beside whatever drives its outputs (2 + the input)
                 const Control &c = status->second;
                 if (!taken.insert({c.row, c.col, 2 + c.out}).second)
@@ -455,6 +538,13 @@ struct SlgImpl : HimbaechelAPI
                           where.c_str());
             if (!taken.insert({row, col, -1}).second || taken.count({row, col, 0}) || taken.count({row, col, 1}))
                 log_error("slg47910: %s: pad (%d,%d) taken twice\n", at.c_str(), row, col);
+            if (iocfg.any()) {
+                int gidx = gpio_index(row, col);
+                if (gidx < 0)
+                    log_error("slg47910: %s: electrical options only apply to GPIO0-18, not %s\n", at.c_str(),
+                              where.c_str());
+                gpio_configs[gidx] = iocfg;
+            }
             io_bels[port] = iob_at(row, col, at);
         }
     }
@@ -740,11 +830,28 @@ struct SlgImpl : HimbaechelAPI
                 made.push_back(std::move(cell));
                 continue;
             }
+            NetInfo *out_data = port.net;
+            CellInfo *tb = out_data ? out_data->driver.cell : nullptr;
+            if (tb != nullptr && tb->type == ctx->id("$_TBUF_")) {
+                NetInfo *data = tb->getPort(ctx->id("A")), *en = tb->getPort(ctx->id("E"));
+                for (const char *pin : {"A", "E", "Y"})
+                    tb->disconnectPort(ctx->id(pin));
+                ctx->cells.erase(tb->name);
+                const CellInfo *edrv = en ? en->driver.cell : nullptr;
+                bool off = en == nullptr || (edrv && edrv->type == ctx->id("GND"));
+                if (off)
+                    continue;
+                if (!(edrv && edrv->type == ctx->id("VCC"))) {
+                    cell->addInput(id_OE);
+                    cell->connectPort(id_OE, en);
+                }
+                out_data = data;
+            }
             cell->addInput(id_PAD);
             // A pad held at a constant has a constant of its own, which the
             // placer can put beside it: the design's one would be wherever its
             // many flip-flops' enables want it.
-            const CellInfo *driver = port.net->driver.cell;
+            const CellInfo *driver = out_data ? out_data->driver.cell : nullptr;
             bool vcc = driver && driver->type == ctx->id("VCC"), gnd = driver && driver->type == ctx->id("GND");
             if (vcc || gnd) {
                 auto lut = std::make_unique<CellInfo>(ctx, ctx->idf("$const_%s", pname.c_str()), id_SLG_LUT);
@@ -756,7 +863,7 @@ struct SlgImpl : HimbaechelAPI
                 cell->connectPort(id_PAD, held);
                 made.push_back(std::move(lut));
             } else
-                cell->connectPort(id_PAD, port.net);
+                cell->connectPort(id_PAD, out_data);
             made.push_back(std::move(cell));
         }
         // A BRAM clock output takes its port's clock input, or the clock input
@@ -914,7 +1021,7 @@ struct SlgImpl : HimbaechelAPI
     {
         std::map<IdString, std::vector<CellInfo *>> clocked;
         for (auto &[name, ci] : ctx->cells) {
-            NetInfo *clk = ci->type == id_SLG_FF ? ci->getPort(id_CLK) : nullptr;
+            NetInfo *clk = ci->type.in(id_SLG_FF, id_SLG_RAM) ? ci->getPort(id_CLK) : nullptr;
             if (clk != nullptr && clk->driver.cell != nullptr && clk->driver.cell->type != id_SLG_CLKIN)
                 clocked[clk->name].push_back(ci.get());
         }
@@ -1505,19 +1612,194 @@ struct SlgImpl : HimbaechelAPI
             log_info("slg47910: %d pairs of LUTs share a slice\n", pairs);
     }
 
+    // Distributed RAM primitives (RAM32X1S, RAM64X1S, RAM128X1S, RAM32X1D,
+    // RAM64X1D) pack onto the 40 memory-row L1 (RBB6M) sites as SLG_RAM cells.
+    void pack_rams()
+    {
+        std::vector<CellInfo *> rams;
+        for (auto &[name, ci] : ctx->cells)
+            if (ci->type.in(id_RAM32X1S, id_RAM64X1S, id_RAM128X1S, id_RAM32X1D, id_RAM64X1D))
+                rams.push_back(ci.get());
+        if (rams.empty())
+            return;
+
+        NetInfo *const_net[2] = {nullptr, nullptr};
+        auto get_const = [&](int val) -> NetInfo * {
+            if (const_net[val] == nullptr) {
+                CellInfo *lut = ctx->createCell(ctx->idf("$ram_const%d", val), id_SLG_LUT);
+                lut->params[id_INIT] = Property(val ? 0xFFFFFFFFFFFFFFFFull : 0x0ull, 64);
+                lut->params[id_LUT_MODE] = Property("LUT5");
+                lut->addOutput(id_O);
+                const_net[val] = ctx->createNet(ctx->idf("$ram_const%d_o", val));
+                lut->connectPort(id_O, const_net[val]);
+            }
+            return const_net[val];
+        };
+
+        auto init_to_hex = [](const CellInfo *ci, int nbits) -> std::string {
+            auto it = ci->params.find(id_INIT);
+            std::string bits(nbits, '0');
+            if (it != ci->params.end()) {
+                const Property &p = it->second;
+                if (!p.is_string) {
+                    for (int i = 0; i < std::min(nbits, int(p.str.size())); i++)
+                        if (p.str[i] == Property::S1)
+                            bits[i] = '1';
+                } else {
+                    // Hex string (e.g. "0x..." or plain hex)
+                    std::string s = p.as_string();
+                    if (s.rfind("0x", 0) == 0 || s.rfind("0X", 0) == 0)
+                        s = s.substr(2);
+                    int pos = 0;
+                    for (int i = int(s.size()) - 1; i >= 0 && pos < nbits; i--) {
+                        char ch = s[i];
+                        int v = (ch >= '0' && ch <= '9') ? (ch - '0')
+                                : (ch >= 'a' && ch <= 'f') ? (10 + ch - 'a')
+                                : (ch >= 'A' && ch <= 'F') ? (10 + ch - 'A')
+                                : -1;
+                        if (v < 0)
+                            continue;
+                        for (int b = 0; b < 4 && pos < nbits; b++, pos++)
+                            bits[pos] = ((v >> b) & 1) ? '1' : '0';
+                    }
+                }
+            }
+            static const char *HEX = "0123456789ABCDEF";
+            std::string out = "0x";
+            for (int i = nbits - 4; i >= 0; i -= 4) {
+                int v = (bits[i] == '1') | ((bits[i + 1] == '1') << 1) | ((bits[i + 2] == '1') << 2) |
+                        ((bits[i + 3] == '1') << 3);
+                out.push_back(HEX[v]);
+            }
+            return out;
+        };
+
+        for (CellInfo *ci : rams) {
+            if (param(ci, id_IS_WCLK_INVERTED) != 0)
+                log_error("slg47910: %s has IS_WCLK_INVERTED=1, which is not supported\n", ci->name.c_str(ctx));
+
+            IdString rtype = ci->type;
+            int nbits = rtype == id_RAM128X1S ? 128 : rtype.in(id_RAM64X1S, id_RAM64X1D) ? 64 : 32;
+            std::string init_hex = init_to_hex(ci, nbits);
+
+            auto take = [&](IdString p) -> NetInfo * {
+                NetInfo *n = ci->getPort(p);
+                ci->disconnectPort(p);
+                return n;
+            };
+            NetInfo *wclk = take(id_WCLK);
+            NetInfo *we = take(id_WE);
+            NetInfo *d = take(id_D);
+            NetInfo *a[7] = {take(id_A0), take(id_A1), take(id_A2), take(id_A3),
+                             take(id_A4), take(id_A5), take(id_A6)};
+            NetInfo *dpra[6] = {take(id_DPRA0), take(id_DPRA1), take(id_DPRA2),
+                                take(id_DPRA3), take(id_DPRA4), take(id_DPRA5)};
+            NetInfo *o = take(id_O);
+            NetInfo *spo = take(id_SPO);
+            NetInfo *dpo = take(id_DPO);
+
+            ci->ports.clear();
+            ci->type = id_SLG_RAM;
+            ci->params[id_RAM_TYPE] = Property(rtype.str(ctx));
+            ci->params[id_INIT] = Property(init_hex);
+
+            auto wire_in = [&](IdString p, NetInfo *n) {
+                ci->addInput(p);
+                int c = -1;
+                if (n != nullptr && n->driver.cell != nullptr) {
+                    if (n->driver.cell->type == ctx->id("GND"))
+                        c = 0;
+                    else if (n->driver.cell->type == ctx->id("VCC"))
+                        c = 1;
+                }
+                if (n == nullptr)
+                    n = get_const(0);
+                else if (c >= 0)
+                    n = get_const(c);
+                ci->connectPort(p, n);
+            };
+            auto wire_out = [&](IdString p, NetInfo *n) {
+                if (n == nullptr)
+                    return;
+                ci->addOutput(p);
+                ci->connectPort(p, n);
+            };
+            static const IdString SL_I[4][5] = {
+                    {id_A_I0, id_A_I1, id_A_I2, id_A_I3, id_A_I4},
+                    {id_B_I0, id_B_I1, id_B_I2, id_B_I3, id_B_I4},
+                    {id_C_I0, id_C_I1, id_C_I2, id_C_I3, id_C_I4},
+                    {id_D_I0, id_D_I1, id_D_I2, id_D_I3, id_D_I4},
+            };
+
+            if (wclk == nullptr)
+                log_error("slg47910: %s has no WCLK connected\n", ci->name.c_str(ctx));
+            ci->addInput(id_CLK);
+            ci->connectPort(id_CLK, wclk);
+            wire_in(id_WE, we);
+
+            if (rtype == id_RAM32X1S) {
+                for (int k = 0; k < 5; k++)
+                    wire_in(SL_I[3][k], a[k]);
+                wire_in(id_D_XI, d);
+                wire_out(id_O_D, o);
+            } else if (rtype == id_RAM64X1S) {
+                for (int sl : {2, 3})
+                    for (int k = 0; k < 5; k++)
+                        wire_in(SL_I[sl][k], a[k]);
+                wire_in(id_C_XI, a[5]);
+                wire_in(id_D_XI, d);
+                wire_out(id_OMUX_C, o);
+            } else if (rtype == id_RAM128X1S) {
+                for (int sl = 0; sl < 4; sl++)
+                    for (int k = 0; k < 5; k++)
+                        wire_in(SL_I[sl][k], a[k]);
+                wire_in(id_A_XI, a[5]);
+                wire_in(id_B_XI, a[6]);
+                wire_in(id_C_XI, a[5]);
+                wire_in(id_D_XI, d);
+                wire_out(id_OMUX_B, o);
+            } else if (rtype == id_RAM32X1D) {
+                for (int k = 0; k < 5; k++) {
+                    wire_in(SL_I[3][k], a[k]);
+                    wire_in(SL_I[2][k], dpra[k]);
+                }
+                wire_in(id_C_XI, d);
+                wire_in(id_D_XI, d);
+                wire_out(id_O_D, spo);
+                wire_out(id_O_C, dpo);
+            } else if (rtype == id_RAM64X1D) {
+                for (int sl : {2, 3})
+                    for (int k = 0; k < 5; k++)
+                        wire_in(SL_I[sl][k], a[k]);
+                for (int sl : {0, 1})
+                    for (int k = 0; k < 5; k++)
+                        wire_in(SL_I[sl][k], dpra[k]);
+                wire_in(id_A_XI, dpra[5]);
+                wire_in(id_B_XI, d);
+                wire_in(id_C_XI, a[5]);
+                wire_in(id_D_XI, d);
+                wire_out(id_OMUX_C, spo);
+                wire_out(id_OMUX_A, dpo);
+            }
+        }
+        log_info("slg47910: packed %zu distributed RAM cell(s)\n", rams.size());
+    }
+
     void pack() override
     {
         for (auto &[name, ci] : ctx->cells) {
             std::string type = ci->type.str(ctx);
-            if ((type.rfind("MUXF", 0) == 0 && type != "MUXF7" && type != "MUXF8") || type.rfind("RAM", 0) == 0 ||
+            bool supported_ram = ci->type.in(id_RAM32X1S, id_RAM64X1S, id_RAM128X1S, id_RAM32X1D, id_RAM64X1D);
+            if ((type.rfind("MUXF", 0) == 0 && type != "MUXF7" && type != "MUXF8") ||
+                (type.rfind("RAM", 0) == 0 && !supported_ram) ||
                 type.rfind("SRL", 0) == 0 || type.rfind("RAMB", 0) == 0 || type.rfind("PLL", 0) == 0 ||
                 type.rfind("MMCM", 0) == 0)
-                log_error("slg47910: %s (%s) is not supported yet: the chipdb has neither MUXF5/6, memory nor a PLL "
-                          "(synthesise with -nobram -nodsp -nolutram)\n",
+                log_error("slg47910: %s (%s) is not supported yet\n",
                           name.c_str(ctx), type.c_str());
         }
         read_pins();
         pack_io();
+        pack_rams();
         pack_luts();
         pack_ffs();
         pack_fabric_clocks();
@@ -1542,19 +1824,20 @@ struct SlgImpl : HimbaechelAPI
     // its sites, four bits a site.
     void cap_slices()
     {
-        int luts = 0, ffs = 0, carry = 0, muxf8 = 0, sites = 0;
+        int luts = 0, ffs = 0, carry = 0, muxf8 = 0, rams = 0, sites = 0;
         for (BelId bel : ctx->getBels())
             sites += ctx->getBelType(bel) == id_SLG_CARRY && ctx->getBelLocation(bel).z == CARRY_Z;
         for (auto &[name, ci] : ctx->cells) {
             carry += ci->type == id_SLG_CARRY;
             muxf8 += ci->type == id_SLG_MUXF8;
+            rams += ci->type == id_SLG_RAM;
             if (ci->cluster != ClusterId() && getClusterRootCell(ci->cluster)->type.in(id_SLG_CARRY, id_SLG_MUXF8))
                 continue;
             luts += ci->type == id_SLG_LUT;
             ffs += ci->type == id_SLG_FF &&
                    (ci->cluster == ClusterId() || getClusterRootCell(ci->cluster)->type != id_SLG_LUT);
         }
-        int demand = luts + (ffs + 1) / 2, free = sites - (carry + 3) / 4 - muxf8;
+        int demand = luts + (ffs + 1) / 2, free = sites - (carry + 3) / 4 - muxf8 - rams;
         slices = std::clamp((5 * demand + 4 * free - 1) / (4 * std::max(free, 1)), 2, 4);
         log_info("slg47910: %d slices of logic in %d sites: at most %d slices a site\n", demand, free, slices);
     }
@@ -1630,7 +1913,8 @@ struct SlgImpl : HimbaechelAPI
         // A bel left empty is checked too: a flip-flop moved away can leave
         // the other of its slice taking D from the fabric, one more net on
         // the I5 pins.
-        if (!ctx->getBelType(bel).in(id_SLG_LUT, id_SLG_LUTL, id_SLG_FF, id_SLG_CARRY, id_SLG_MUXF7, id_SLG_MUXF8))
+        if (!ctx->getBelType(bel).in(id_SLG_LUT, id_SLG_LUTL, id_SLG_FF, id_SLG_CARRY, id_SLG_MUXF7, id_SLG_MUXF8,
+                                     id_SLG_RAM))
             return true;
         Loc at = ctx->getBelLocation(bel);
         auto fail = [&](const char *why) {
@@ -1638,6 +1922,18 @@ struct SlgImpl : HimbaechelAPI
                 log_warning("slg47910: (%d,%d): %s\n", at.x, at.y, why);
             return false;
         };
+        BelId ram_bel = ctx->getBelByLocation(Loc(at.x, at.y, RAM_Z));
+        const CellInfo *ram = ram_bel != BelId() ? ctx->getBoundBelCell(ram_bel) : nullptr;
+        if (ram != nullptr) {
+            for (int k = 0; k < 3; k++)
+                if (bound_at(at, MUXF_Z + k) != nullptr)
+                    return fail("distributed RAM owns its memory site exclusively");
+            for (int sl = 0; sl < 4; sl++)
+                if (bound_at(at, sl) || bound_at(at, FF_Z + sl) || bound_at(at, OFF_Z + sl) ||
+                    bound_at(at, CARRY_Z + sl) || bound_at(at, LUTL_Z + sl))
+                    return fail("distributed RAM owns its memory site exclusively");
+            return true;
+        }
         int busy = 0;
         bool logic = false;
         std::set<const NetInfo *> i5;
@@ -1838,7 +2134,7 @@ struct SlgImpl : HimbaechelAPI
             const CellInfo *ci = net->driver.cell;
             if (ci->type == id_SLG_IOB)
                 continue;
-            if (ci->type == id_SLG_FF) {
+            if (ci->type.in(id_SLG_FF, id_SLG_RAM)) {
                 auto it = domains.find(net_of(ci, id_CLK));
                 domain = std::max(domain, it == domains.end() ? 0 : it->second);
                 continue;
@@ -1960,6 +2256,25 @@ struct SlgImpl : HimbaechelAPI
             first = false;
         }
 
+        f << "\n],\n\"rams\": [";
+        first = true;
+        for (auto &[name, ci] : ctx->cells) {
+            if (ci->type != id_SLG_RAM || ci->bel == BelId())
+                continue;
+            Loc loc = ctx->getBelLocation(ci->bel);
+            std::string clk_net = net_of(ci.get(), id_CLK);
+            Clock clock = clocks.count(clk_net) ? clocks.at(clk_net) : Clock();
+            f << (first ? "\n" : ",\n") << "  {\"name\":\"" << json_escape(name.str(ctx)) << "\",\"x\":" << loc.x
+              << ",\"y\":" << loc.y << ",\"ram_type\":\"" << text(ci.get(), id_RAM_TYPE) << "\",\"init\":\""
+              << text(ci.get(), id_INIT) << "\",\"clk_domain\":" << clock.domain << ",\"clk_token\":\"" << clock.token
+              << "\",\"clk_side\":\"" << clock.side << "\",\"clk_net\":\"" << json_escape(clk_net)
+              << "\",\"we_pin\":" << in_pin(ci->bel, id_WE) << ",\"m5_pins\":[" << in_pin(ci->bel, id_A_I4) << ","
+              << in_pin(ci->bel, id_B_I4) << "," << in_pin(ci->bel, id_C_I4) << "," << in_pin(ci->bel, id_D_I4)
+              << "],\"xi_pins\":[" << in_pin(ci->bel, id_A_XI) << "," << in_pin(ci->bel, id_B_XI) << ","
+              << in_pin(ci->bel, id_C_XI) << "," << in_pin(ci->bel, id_D_XI) << "]}";
+            first = false;
+        }
+
         f << "\n],\n\"clocks\": [";
         first = true;
         for (auto &[name, ci] : ctx->cells) {
@@ -1987,6 +2302,14 @@ struct SlgImpl : HimbaechelAPI
             first = false;
         }
         f << "\n],\n\"brams\": \"" << std::string(bram_blocks.begin(), bram_blocks.end()) << "\"";
+        f << ",\n\"gpio_config\": [";
+        first = true;
+        for (auto &[gidx, cfg] : gpio_configs) {
+            f << (first ? "\n" : ",\n") << "  {\"gpio\":" << gidx << ",\"pullup\":" << cfg.pullup
+              << ",\"drive\":" << cfg.drive << ",\"open_drain\":" << cfg.open_drain << "}";
+            first = false;
+        }
+        f << "\n]";
         std::map<std::string, int> domains;
         for (auto &[net, c] : clocks)
             domains[net] = c.domain;
