@@ -40,6 +40,7 @@
 #include "log.h"
 #include "nextpnr.h"
 #include "placer_heap.h"
+#include "timing.h"
 #include "util.h"
 
 #define GEN_INIT_CONSTIDS
@@ -283,6 +284,7 @@ struct SlgImpl : HimbaechelAPI
         HimbaechelAPI::init(ctx);
         lut_m = ctx->get_cell_timing_idx(id_SLG_LUT_M);
         lutl_m = ctx->get_cell_timing_idx(id_SLG_LUTL_M);
+        ff_timing = ctx->get_cell_timing_idx(id_SLG_FF);
         // The site each site's carry out goes on to: the far end of its CARRY pip.
         for (BelId bel : ctx->getBels()) {
             if (ctx->getBelType(bel) == id_SLG_RAM) {
@@ -654,16 +656,42 @@ struct SlgImpl : HimbaechelAPI
         int64_t postdiv2 = param(pll, id_POSTDIV2, 2);
         int64_t bypass = param(pll, id_BYPASS, 0);
         int64_t ref_sel = param(pll, id_REF_CLK_SEL, 0);
-        if (fbdiv < 1 || fbdiv > 4095)
-            log_error("slg47910: %s: FBDIV=%lld out of range 1..4095\n", what.c_str(), (long long)fbdiv);
+        // The datasheet's limits (3.3.3 PLL Specifications, 6.3.2 Signal Descriptions).
+        if (fbdiv < 16 || fbdiv > 400)
+            log_error("slg47910: %s: FBDIV=%lld out of range 16..400\n", what.c_str(), (long long)fbdiv);
         if (refdiv < 1 || refdiv > 63)
             log_error("slg47910: %s: REFDIV=%lld out of range 1..63\n", what.c_str(), (long long)refdiv);
         if (postdiv1 < 1 || postdiv1 > 7)
             log_error("slg47910: %s: POSTDIV1=%lld out of range 1..7\n", what.c_str(), (long long)postdiv1);
         if (postdiv2 < 1 || postdiv2 > 7)
             log_error("slg47910: %s: POSTDIV2=%lld out of range 1..7\n", what.c_str(), (long long)postdiv2);
+        if (postdiv2 > postdiv1)
+            log_error("slg47910: %s: POSTDIV1=%lld POSTDIV2=%lld: the datasheet does not accept a POSTDIV2 larger than "
+                      "POSTDIV1; swap them\n",
+                      what.c_str(), (long long)postdiv1, (long long)postdiv2);
         if (bypass < 0 || bypass > 1 || ref_sel < 0 || ref_sel > 1)
             log_error("slg47910: %s: BYPASS and REF_CLK_SEL must be 0 or 1\n", what.c_str());
+        // From the oscillator (50 MHz) the frequencies are known; from GPIO2 they depend on its clock.
+        double fout = 0;
+        if (ref_sel == 0) {
+            const double fin = 50.0, pfd = fin / refdiv, vco = pfd * fbdiv;
+            fout = bypass ? fin : vco / (postdiv1 * postdiv2);
+            if (!bypass) {
+                if (pfd < 5.0)
+                    log_error("slg47910: %s: 50 MHz / REFDIV=%lld is %.2f MHz, below the PLL's 5 MHz minimum\n",
+                              what.c_str(), (long long)refdiv, pfd);
+                if (vco < 500.0 || vco > 2000.0)
+                    log_error("slg47910: %s: 50 MHz * FBDIV / REFDIV is %.1f MHz, outside the VCO's 500..2000 MHz\n",
+                              what.c_str(), vco);
+                if (fout < 10.0)
+                    log_error("slg47910: %s: the PLL's clock would be %.2f MHz, below its 10 MHz minimum\n",
+                              what.c_str(), fout);
+            }
+        } else if (!bypass) {
+            log_info("slg47910: %s: the PLL takes its clock from GPIO2: make GPIO2's clock * FBDIV / REFDIV 500..2000 "
+                     "MHz, and GPIO2's clock / REFDIV at least 5 MHz\n",
+                     what.c_str());
+        }
 
         auto hold_ctl = [&](const std::string &cname, int val) {
             const Control &c = control_names().at(cname);
@@ -706,6 +734,12 @@ struct SlgImpl : HimbaechelAPI
             cell->params[id_CLK_DOMAIN] = Property(clock_domain("W1"));
             extra_clock_nets[clkout] = "W1";
             made.push_back(std::move(cell));
+            // Timed at the frequency it runs at, unless the pin file sets one (set_frequency).
+            if (fout > 0 && clkout->clkconstr == nullptr) {
+                ctx->addClock(clkout->name, float(fout));
+                log_info("slg47910: %s: timing the PLL's clock %s at %.2f MHz\n", what.c_str(),
+                         clkout->name.c_str(ctx), fout);
+            }
         }
         log_info("slg47910: packed SLG_PLL %s (FBDIV=%lld REFDIV=%lld POSTDIV1=%lld POSTDIV2=%lld)\n", what.c_str(),
                  (long long)fbdiv, (long long)refdiv, (long long)postdiv1, (long long)postdiv2);
@@ -1196,6 +1230,34 @@ struct SlgImpl : HimbaechelAPI
     // (IS_WCLK_INVERTED=1 / IS_CLK_INVERTED=1) use domain 1's global clock
     // inverter (CLK_9_INV=1). Domain 1 can share the same clock source token
     // as domain 0 (W0, W1, or N0) via the CLKIN_INV bel.
+    // The clock net domain 1 inverts (CLK_9_INV) for one of domain 0's
+    // clocks, and the clock it inverts.
+    dict<IdString, NetInfo *> inverted_clocks;
+    IdString id_clk_timed; // a cell's port of no bel pin, on the clock it inverts
+
+    // A cell clocked by an inverted clock is timed on the falling edge of
+    // the clock it inverts, so a path between the two is given half a
+    // period, as it has, and not taken for one between unrelated clocks.
+    // The cell takes that clock on a port of its own, as an IOB's flip-flop
+    // does; its CLK stays on the inverted net, which is the one routed.
+    void time_inverted_clocks()
+    {
+        id_clk_timed = ctx->id("CLK_TIMED");
+        int n = 0;
+        for (auto &[name, ci] : ctx->cells) {
+            NetInfo *clk = ci->getPort(id_CLK);
+            if (clk == nullptr || !inverted_clocks.count(clk->name))
+                continue;
+            ci->addInput(id_clk_timed);
+            ci->connectPort(id_clk_timed, inverted_clocks.at(clk->name));
+            ci->cell_bel_pins[id_clk_timed] = {};
+            n++;
+        }
+        for (auto &[inv, orig] : inverted_clocks)
+            log_info("slg47910: %d cell(s) on %s timed on the falling edge of %s\n", n, inv.c_str(ctx),
+                     orig->name.c_str(ctx));
+    }
+
     void pack_inverted_clocks()
     {
         auto is_inv = [&](const CellInfo *ci) {
@@ -1262,6 +1324,7 @@ struct SlgImpl : HimbaechelAPI
         clkin->params[id_CLK_DOMAIN] = Property(1);
         clkin->params[id_CLK_INV] = Property(1);
         NetInfo *inv_net = ctx->createNet(ctx->idf("$clk_inv_%s", orig_clk->name.c_str(ctx)));
+        inverted_clocks[inv_net->name] = orig_clk;
         clkin->addOutput(id_PAD);
         clkin->connectPort(id_PAD, inv_net);
         for (CellInfo *ci : inv_cells) {
@@ -1274,6 +1337,23 @@ struct SlgImpl : HimbaechelAPI
         log_info("slg47910: %zu falling-edge cell(s) on %s (%s) mapped to domain 1 (CLK_9_INV=1)\n", inv_cells.size(),
                  orig_clk->name.c_str(ctx), token.c_str());
         ctx->cells[clkin->name] = std::move(clkin);
+    }
+
+    // A pad's flip-flop is timed as the fabric's (timing.json's FF): the
+    // vendor's flow never uses it, so its data states no arcs of its own,
+    // and the clock reaches the edge's blocks when it reaches the others
+    // (combined_clk.csv). The pad takes its clock on a CLK port of no bel
+    // pin, as the BRAM's ports do: the clock is not routed there.
+    void clock_iob_ff(CellInfo *ci, NetInfo *clk_net)
+    {
+        ci->addInput(id_CLK);
+        ci->connectPort(id_CLK, clk_net);
+        ci->cell_bel_pins[id_CLK] = {};
+    }
+    bool iob_ff_port(const CellInfo *cell, IdString port) const
+    {
+        return cell->type == id_SLG_IOB && ((port == id_PAD && iob_out_ff_clk.count(cell->name)) ||
+                                            (port == id_IN0 && iob_in_ff_clk.count(cell->name)));
     }
 
     // Pack plain FDRE (INIT=0, no CE, no R) directly feeding a pure-output
@@ -1335,6 +1415,7 @@ struct SlgImpl : HimbaechelAPI
             ci->connectPort(id_PAD, d_net);
             ci->params[id_OUT_FF] = Property(1);
             iob_out_ff_clk[ci->name] = clk_net;
+            clock_iob_ff(ci.get(), clk_net);
             erase_ffs.push_back(ff->name);
             n_out++;
         }
@@ -1366,6 +1447,7 @@ struct SlgImpl : HimbaechelAPI
             ci->connectPort(id_IN0, q_net);
             ci->params[id_IN_FF] = Property(1);
             iob_in_ff_clk[ci->name] = clk_net;
+            clock_iob_ff(ci.get(), clk_net);
             erase_ffs.push_back(ff->name);
             n_in++;
         }
@@ -2299,6 +2381,7 @@ struct SlgImpl : HimbaechelAPI
                             {{id_INIT, Property(0xFFFFFFFFFFFFFFFFull, 64)}}, {{id_INIT, Property(0x0ull, 64)}});
         pair_luts();
         cap_slices();
+        time_inverted_clocks();
     }
 
     // The four nodes of a slice's input pool each feed several slices of the
@@ -2341,7 +2424,7 @@ struct SlgImpl : HimbaechelAPI
 
     // A bel of a memory site's logic (gen/slg47910_gen.py's BEL_FLAG_MEMORY).
     static constexpr uint32_t BEL_FLAG_MEMORY = 0x100;
-    int lut_m = -1, lutl_m = -1;
+    int lut_m = -1, lutl_m = -1, ff_timing = -1;
 
     // A LUT placed in a memory site takes the memory layer's arcs: the vendor
     // times its LUTs 0.4-1.1 ns slower after routing (timing.json's LUT_M).
@@ -2364,12 +2447,39 @@ struct SlgImpl : HimbaechelAPI
             clockInfoCount = 1;
             return it->second.out ? TMG_REGISTER_OUTPUT : TMG_REGISTER_INPUT;
         }
-        if (cell->type == id_SLG_IOB && port.in(id_WCLK, id_RCLK))
+        if (iob_ff_port(cell, port)) {
+            clockInfoCount = 1;
+            return port == id_IN0 ? TMG_REGISTER_OUTPUT : TMG_REGISTER_INPUT;
+        }
+        if (cell->type == id_SLG_IOB && port.in(id_WCLK, id_RCLK, id_CLK))
+            return TMG_CLOCK_INPUT;
+        if (port == id_clk_timed && id_clk_timed != IdString())
             return TMG_CLOCK_INPUT;
         return HimbaechelAPI::getPortTimingClass(cell, port, clockInfoCount);
     }
     TimingClockingInfo getPortClockingInfo(const CellInfo *cell, IdString port, int index) const override
     {
+        TimingClockingInfo info = clocking_info(cell, port, index);
+        if (info.clock_port == id_CLK && cell->ports.count(id_clk_timed)) {
+            info.clock_port = id_clk_timed;
+            info.edge = info.edge == RISING_EDGE ? FALLING_EDGE : RISING_EDGE;
+        }
+        return info;
+    }
+    TimingClockingInfo clocking_info(const CellInfo *cell, IdString port, int index) const
+    {
+        if (iob_ff_port(cell, port)) {
+            const auto *arcs = ctx->lookup_cell_seq_timings(ff_timing, port == id_IN0 ? id_Q : id_D);
+            NPNR_ASSERT(arcs != nullptr && arcs->ssize() > 0);
+            const auto &arc = (*arcs)[0];
+            TimingClockingInfo info;
+            info.clock_port = id_CLK;
+            info.edge = RISING_EDGE;
+            info.setup = DelayPair(arc.setup.fast_min, arc.setup.slow_max);
+            info.hold = DelayPair(arc.hold.fast_min, arc.hold.slow_max);
+            info.clockToQ = DelayQuad(arc.clk_q.fast_min, arc.clk_q.slow_max);
+            return info;
+        }
         auto it = bram_arcs.find({cell->name, port});
         if (it == bram_arcs.end())
             return HimbaechelAPI::getPortClockingInfo(cell, port, index);
@@ -2903,6 +3013,29 @@ struct SlgImpl : HimbaechelAPI
             emit_placement();
         if (ctx->args.options.count("routing"))
             emit_routing();
+        time_other_corners();
+    }
+
+    // The design is placed and routed at one corner (-o speed=..., the vendor's worst case when not given).
+    // The same routes are timed at the other corners too, so a build shows its Fmax at each: the
+    // worst case, which every chip meets, and the typical, which a chip at room temperature reaches.
+    void time_other_corners()
+    {
+        const SpeedGradePOD *timed = ctx->speed_grade;
+        log_info("slg47910: placed and routed at corner %s\n", IdString(timed->name).c_str(ctx));
+        for (const auto &grade : ctx->chip_info->speed_grades) {
+            if (&grade == timed || grade.cell_types.ssize() != timed->cell_types.ssize())
+                continue;
+            ctx->speed_grade = &grade;
+            TimingAnalyser tmg(ctx);
+            tmg.setup_only = false;
+            tmg.with_clock_skew = true;
+            tmg.setup(false, false, true);
+            for (auto &[clock, fmax] : tmg.get_timing_result().clock_fmax)
+                log_info("slg47910: at corner %s: Max frequency for clock '%s': %.2f MHz\n",
+                         IdString(grade.name).c_str(ctx), clock.c_str(ctx), fmax.achieved);
+        }
+        ctx->speed_grade = timed;
     }
 
   private:
