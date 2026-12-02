@@ -205,7 +205,7 @@ def main():
     # that every L0 site's CLK is one pip from. E0 and E1 take back what the
     # fabric sends out at pad (31,11) (logic as clock, app note AN-FG-019).
     tt0 = by_tile[(0, 0)]
-    for z, (token, _d) in enumerate([("W0", 0), ("N0", 0), ("N1", 1), ("W1", 0), ("E0", 1), ("E1", 1)]):
+    for z, (token, _d) in enumerate([("W0", 0), ("N0", 0), ("N1", 1), ("W1", 0), ("E0", 1), ("E1", 1), ("INV", 1)]):
         wire = f"CLKPAD_{token}"
         tt0.create_wire(wire, "CLKPAD")
         bel = tt0.create_bel(f"CLKIN_{token}", "SLG_CLKIN", z=100 + z)
@@ -373,6 +373,8 @@ def main():
                     tt.add_bel_pin(ram, f"{sl_name}_I{k}", rw, PinType.INPUT)
                 tt.add_bel_pin(ram, f"{sl_name}_I4", f"LUTI{sl}_4", PinType.INPUT)
                 tt.add_bel_pin(ram, f"{sl_name}_XI", f"XI{sl}", PinType.INPUT)
+            tt.add_bel_pin(ram, "O_A", "LUTO0", PinType.OUTPUT)
+            tt.add_bel_pin(ram, "O_B", "LUTO1", PinType.OUTPUT)
             tt.add_bel_pin(ram, "O_D", "LUTO3", PinType.OUTPUT)
             tt.add_bel_pin(ram, "O_C", "LUTO2", PinType.OUTPUT)
             tt.add_bel_pin(ram, "OMUX_A", "F7A", PinType.OUTPUT)

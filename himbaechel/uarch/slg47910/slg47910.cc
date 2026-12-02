@@ -285,6 +285,11 @@ struct SlgImpl : HimbaechelAPI
         lutl_m = ctx->get_cell_timing_idx(id_SLG_LUTL_M);
         // The site each site's carry out goes on to: the far end of its CARRY pip.
         for (BelId bel : ctx->getBels()) {
+            if (ctx->getBelType(bel) == id_SLG_RAM) {
+                Loc at = ctx->getBelLocation(bel);
+                memory_sites.push_back(at);
+                memory_site_set.insert({at.x, at.y});
+            }
             if (ctx->getBelType(bel) != id_SLG_CARRY || ctx->getBelLocation(bel).z != CARRY_Z + 3)
                 continue;
             Loc at = ctx->getBelLocation(bel);
@@ -351,6 +356,10 @@ struct SlgImpl : HimbaechelAPI
     std::vector<BramClock> bram_clocks; // a BRAM clock output and the clock input it takes
     std::set<char> bram_blocks;         // the BRAM blocks a design uses: N (slices 0-3), S (4-7)
     std::set<int> bram_slices;          // the BRAM slices taken: by the pin file's names, by SLG_BRAM cells
+    bool has_pll_cell = false;
+    std::map<const NetInfo *, std::string> extra_clock_nets; // SLG_PLL CLKOUT -> "W1"
+    std::map<IdString, NetInfo *> iob_out_ff_clk;
+    std::map<IdString, NetInfo *> iob_in_ff_clk;
 
     BelId iob_at(int row, int col, const std::string &where)
     {
@@ -557,6 +566,8 @@ struct SlgImpl : HimbaechelAPI
         std::set<std::string> used;
         for (auto &[port, t] : clock_ports)
             used.insert(t);
+        if (has_pll_cell)
+            used.insert("W1");
         bool zero = used.count("W1") || used.count("N0");
         if ((used.count("W1") && used.count("N0")) || (zero && used.count("W0") && used.count("N1")))
             log_error("slg47910: more clock inputs than the two clock domains hold\n");
@@ -594,10 +605,111 @@ struct SlgImpl : HimbaechelAPI
     // The clock input whose net a net is: a BRAM's clocks are clock inputs.
     std::string clock_token(const NetInfo *net, const std::string &what)
     {
+        if (net != nullptr && extra_clock_nets.count(net))
+            return extra_clock_nets.at(net);
         for (auto &[port, token] : clock_ports)
             if (net != nullptr && ctx->ports.count(ctx->id(port)) && ctx->ports.at(ctx->id(port)).net == net)
                 return token;
         log_error("slg47910: %s carries no clock input's net: a BRAM clock is a clock input\n", what.c_str());
+    }
+
+    void scan_pll()
+    {
+        int n = 0;
+        for (auto &[name, ci] : ctx->cells)
+            if (ci->type == id_SLG_PLL)
+                n++;
+        if (n > 1)
+            log_error("slg47910: %d SLG_PLL cells instantiated: the SLG47910 has only one PLL\n", n);
+        has_pll_cell = (n == 1);
+        if (!has_pll_cell)
+            return;
+        for (auto &[port, token] : clock_ports)
+            if (token == "W1")
+                log_error("slg47910: SLG_PLL cannot be combined with a manual W1 clock constraint on %s\n", port.c_str());
+        for (auto &[port, c] : control_ports)
+            if ((c.row == 0 && c.col >= 11 && c.col <= 21) || (c.row == 31 && c.col >= 19 && c.col <= 21))
+                log_error("slg47910: SLG_PLL cannot be combined with manual PLL control constraint on %s\n",
+                          port.c_str());
+        for (auto &[port, c] : status_ports)
+            if (c.row == 0 && c.col == 12 && c.out == 1)
+                log_error("slg47910: SLG_PLL cannot be combined with manual PLL_LOCK constraint on %s\n", port.c_str());
+    }
+
+    void pack_pll(std::vector<std::unique_ptr<CellInfo>> &made,
+                  std::vector<std::tuple<Control, NetInfo *, std::string>> &statuses)
+    {
+        CellInfo *pll = nullptr;
+        for (auto &[name, ci] : ctx->cells)
+            if (ci->type == id_SLG_PLL) {
+                pll = ci.get();
+                break;
+            }
+        if (pll == nullptr)
+            return;
+        std::string what = pll->name.str(ctx);
+        int64_t fbdiv = param(pll, id_FBDIV, 40);
+        int64_t refdiv = param(pll, id_REFDIV, 2);
+        int64_t postdiv1 = param(pll, id_POSTDIV1, 4);
+        int64_t postdiv2 = param(pll, id_POSTDIV2, 2);
+        int64_t bypass = param(pll, id_BYPASS, 0);
+        int64_t ref_sel = param(pll, id_REF_CLK_SEL, 0);
+        if (fbdiv < 1 || fbdiv > 4095)
+            log_error("slg47910: %s: FBDIV=%lld out of range 1..4095\n", what.c_str(), (long long)fbdiv);
+        if (refdiv < 1 || refdiv > 63)
+            log_error("slg47910: %s: REFDIV=%lld out of range 1..63\n", what.c_str(), (long long)refdiv);
+        if (postdiv1 < 1 || postdiv1 > 7)
+            log_error("slg47910: %s: POSTDIV1=%lld out of range 1..7\n", what.c_str(), (long long)postdiv1);
+        if (postdiv2 < 1 || postdiv2 > 7)
+            log_error("slg47910: %s: POSTDIV2=%lld out of range 1..7\n", what.c_str(), (long long)postdiv2);
+        if (bypass < 0 || bypass > 1 || ref_sel < 0 || ref_sel > 1)
+            log_error("slg47910: %s: BYPASS and REF_CLK_SEL must be 0 or 1\n", what.c_str());
+
+        auto hold_ctl = [&](const std::string &cname, int val) {
+            const Control &c = control_names().at(cname);
+            held_controls.push_back({c.col, c.row, c.out, val & 1});
+        };
+        hold_ctl("PLL_REF_CLK_SELECTION", int(ref_sel));
+        hold_ctl("PLL_CTRL_BYPASS", int(bypass));
+        for (int k = 0; k < 12; k++)
+            hold_ctl("PLL_CTRL_FBDIV[" + std::to_string(k) + "]", int((fbdiv >> k) & 1));
+        for (int k = 0; k < 6; k++)
+            hold_ctl("PLL_CTRL_REFDIV[" + std::to_string(k) + "]", int((refdiv >> k) & 1));
+        for (int k = 0; k < 3; k++) {
+            hold_ctl("PLL_CTRL_POSTDIV1[" + std::to_string(k) + "]", int((postdiv1 >> k) & 1));
+            hold_ctl("PLL_CTRL_POSTDIV2[" + std::to_string(k) + "]", int((postdiv2 >> k) & 1));
+        }
+
+        NetInfo *en = pll->getPort(id_EN);
+        NetInfo *clkout = pll->getPort(id_CLKOUT);
+        NetInfo *lock = pll->getPort(id_LOCK);
+        for (IdString p : {id_EN, id_CLKOUT, id_LOCK})
+            pll->disconnectPort(p);
+
+        if (en != nullptr)
+            drive_control(control_names().at("PLL_CTRL_EN"), en, what, made);
+        else
+            hold_ctl("PLL_CTRL_EN", 1);
+
+        if (lock != nullptr)
+            statuses.push_back({status_names().at("PLL_LOCK"), lock, what});
+
+        if (clkout != nullptr) {
+            auto cell = std::make_unique<CellInfo>(ctx, ctx->id("$clk_$pll"), id_SLG_CLKIN);
+            cell->addOutput(id_PAD);
+            cell->connectPort(id_PAD, clkout);
+            const ClockToken &w1 = clock_tokens().at("W1");
+            BelId bel = ctx->getBelByLocation(Loc(0, 0, CLKIN_Z + w1.z));
+            cell->attrs[ctx->id("BEL")] = std::string(ctx->nameOfBel(bel));
+            cell->params[id_CLK_TOKEN] = Property(std::string("W1"));
+            cell->params[id_CLK_SIDE] = Property(std::string(w1.side));
+            cell->params[id_CLK_DOMAIN] = Property(clock_domain("W1"));
+            extra_clock_nets[clkout] = "W1";
+            made.push_back(std::move(cell));
+        }
+        log_info("slg47910: packed SLG_PLL %s (FBDIV=%lld REFDIV=%lld POSTDIV1=%lld POSTDIV2=%lld)\n", what.c_str(),
+                 (long long)fbdiv, (long long)refdiv, (long long)postdiv1, (long long)postdiv2);
+        ctx->cells.erase(pll->name);
     }
 
     // A BRAM side's clock outputs (muxes 4-7), each one clock input.
@@ -698,10 +810,15 @@ struct SlgImpl : HimbaechelAPI
             return m;
         }();
         auto clock_net = [&](int mux) -> NetInfo * {
-            if (side_clocks.count(mux))
+            if (side_clocks.count(mux)) {
+                const std::string &tok = side_clocks.at(mux);
+                for (auto &[net, token] : extra_clock_nets)
+                    if (token == tok)
+                        return const_cast<NetInfo *>(net);
                 for (auto &[port, token] : clock_ports)
-                    if (token == side_clocks.at(mux) && ctx->ports.count(ctx->id(port)))
+                    if (token == tok && ctx->ports.count(ctx->id(port)))
                         return ctx->ports.at(ctx->id(port)).net;
+            }
             return nullptr;
         };
         auto held_at_1 = [&](const std::string &name) {
@@ -872,6 +989,7 @@ struct SlgImpl : HimbaechelAPI
             NetInfo *net = ctx->ports.count(ctx->id(pname)) ? ctx->ports.at(ctx->id(pname)).net : nullptr;
             side_clock(mux, clock_ports.count(pname) ? clock_ports.at(pname) : clock_token(net, pname), pname);
         }
+        pack_pll(made, statuses);
         pack_brams(made, statuses);
         for (auto &[mux, token] : side_clocks)
             bram_clocks.push_back({mux, token});
@@ -959,8 +1077,19 @@ struct SlgImpl : HimbaechelAPI
     {
         std::vector<std::unique_ptr<CellInfo>> made;
         for (auto &[name, ci] : ctx->cells) {
-            if (!ci->type.in(id_FDRE, id_FDSE, id_FDCE, id_FDPE))
+            if (!ci->type.in(id_FDRE, id_FDSE, id_FDCE, id_FDPE, id_FDRE_1, id_FDSE_1, id_FDCE_1, id_FDPE_1))
                 continue;
+            if (ci->type.in(id_FDRE_1, id_FDSE_1, id_FDCE_1, id_FDPE_1)) {
+                ci->params[id_IS_C_INVERTED] = Property(1);
+                if (ci->type == id_FDRE_1)
+                    ci->type = id_FDRE;
+                else if (ci->type == id_FDSE_1)
+                    ci->type = id_FDSE;
+                else if (ci->type == id_FDCE_1)
+                    ci->type = id_FDCE;
+                else if (ci->type == id_FDPE_1)
+                    ci->type = id_FDPE;
+            }
             auto dinv = ci->params.find(id_IS_D_INVERTED);
             if (dinv != ci->params.end() && dinv->second.as_int64() != 0) {
                 NetInfo *d = ci->getPort(id_D);
@@ -1061,6 +1190,190 @@ struct SlgImpl : HimbaechelAPI
                  ffs.size(), name.c_str(ctx));
         ctx->cells[pad->name] = std::move(pad);
         ctx->cells[clkin->name] = std::move(clkin);
+    }
+
+    // Falling-edge flip-flops (IS_C_INVERTED=1) and distributed RAMs/SRLs
+    // (IS_WCLK_INVERTED=1 / IS_CLK_INVERTED=1) use domain 1's global clock
+    // inverter (CLK_9_INV=1). Domain 1 can share the same clock source token
+    // as domain 0 (W0, W1, or N0) via the CLKIN_INV bel.
+    void pack_inverted_clocks()
+    {
+        auto is_inv = [&](const CellInfo *ci) {
+            if (ci->type == id_SLG_FF)
+                return param(ci, id_IS_C_INVERTED) != 0;
+            if (ci->type == id_SLG_RAM)
+                return param(ci, id_IS_WCLK_INVERTED) != 0 || param(ci, id_IS_CLK_INVERTED) != 0;
+            return false;
+        };
+        std::map<NetInfo *, std::vector<CellInfo *>> inv_by_net;
+        for (auto &[name, ci] : ctx->cells) {
+            if (!ci->type.in(id_SLG_FF, id_SLG_RAM) || !is_inv(ci.get()))
+                continue;
+            NetInfo *clk = ci->getPort(id_CLK);
+            if (clk == nullptr)
+                log_error("slg47910: %s has inverted clock but no CLK connected\n", name.c_str(ctx));
+            inv_by_net[clk].push_back(ci.get());
+        }
+        if (inv_by_net.empty())
+            return;
+        if (inv_by_net.size() > 1)
+            log_error("slg47910: falling-edge clock used on %zu different clocks: SLG47910 has only one inverted clock "
+                      "domain (CLK_9_INV)\n",
+                      inv_by_net.size());
+
+        NetInfo *orig_clk = inv_by_net.begin()->first;
+        std::vector<CellInfo *> &inv_cells = inv_by_net.begin()->second;
+        CellInfo *orig_clkin = orig_clk->driver.cell;
+        if (orig_clkin == nullptr || orig_clkin->type != id_SLG_CLKIN)
+            log_error("slg47910: inverted clock net %s has no SLG_CLKIN driver\n", orig_clk->name.c_str(ctx));
+
+        int orig_dom = int(param(orig_clkin, id_CLK_DOMAIN));
+        std::string token = text(orig_clkin, id_CLK_TOKEN);
+        std::string side = text(orig_clkin, id_CLK_SIDE);
+
+        if (orig_dom == 1) {
+            // Check whether any non-inverted cell uses this same domain-1 clock.
+            for (auto &[name, ci] : ctx->cells)
+                if (ci->type.in(id_SLG_FF, id_SLG_RAM) && ci->getPort(id_CLK) == orig_clk && !is_inv(ci.get()))
+                    log_error("slg47910: clock %s (%s) is on domain 1 and cannot serve both posedge and negedge "
+                              "flip-flops (only CLK_9 has an inverter)\n",
+                              orig_clk->name.c_str(ctx), token.c_str());
+            orig_clkin->params[id_CLK_INV] = Property(1);
+            for (CellInfo *ci : inv_cells) {
+                ci->params.erase(id_IS_C_INVERTED);
+                ci->params.erase(id_IS_WCLK_INVERTED);
+                ci->params.erase(id_IS_CLK_INVERTED);
+            }
+            log_info("slg47910: inverted domain 1 clock %s (%s, CLK_9_INV=1) for %zu cell(s)\n",
+                     orig_clk->name.c_str(ctx), token.c_str(), inv_cells.size());
+            return;
+        }
+
+        // orig_dom == 0: allocate domain 1 (CLK_9_INV=1) with the same source token.
+        for (auto &[name, ci] : ctx->cells)
+            if (ci->type == id_SLG_CLKIN && int(param(ci.get(), id_CLK_DOMAIN)) == 1)
+                log_error("slg47910: falling-edge clock on %s (%s) needs domain 1 (CLK_9_INV), which %s already takes\n",
+                          orig_clk->name.c_str(ctx), token.c_str(), name.c_str(ctx));
+
+        auto clkin = std::make_unique<CellInfo>(ctx, ctx->id("$clk_$inv"), id_SLG_CLKIN);
+        clkin->attrs[ctx->id("BEL")] = std::string(ctx->nameOfBel(ctx->getBelByLocation(Loc(0, 0, CLKIN_Z + 6))));
+        clkin->params[id_CLK_TOKEN] = Property(token);
+        clkin->params[id_CLK_SIDE] = Property(side);
+        clkin->params[id_CLK_DOMAIN] = Property(1);
+        clkin->params[id_CLK_INV] = Property(1);
+        NetInfo *inv_net = ctx->createNet(ctx->idf("$clk_inv_%s", orig_clk->name.c_str(ctx)));
+        clkin->addOutput(id_PAD);
+        clkin->connectPort(id_PAD, inv_net);
+        for (CellInfo *ci : inv_cells) {
+            ci->disconnectPort(id_CLK);
+            ci->connectPort(id_CLK, inv_net);
+            ci->params.erase(id_IS_C_INVERTED);
+            ci->params.erase(id_IS_WCLK_INVERTED);
+            ci->params.erase(id_IS_CLK_INVERTED);
+        }
+        log_info("slg47910: %zu falling-edge cell(s) on %s (%s) mapped to domain 1 (CLK_9_INV=1)\n", inv_cells.size(),
+                 orig_clk->name.c_str(ctx), token.c_str());
+        ctx->cells[clkin->name] = std::move(clkin);
+    }
+
+    // Pack plain FDRE (INIT=0, no CE, no R) directly feeding a pure-output
+    // GPIO pad or fed directly by a pure-input GPIO pad into the pad's
+    // dedicated IOB flip-flop (unless opted out with (* IOB = "FALSE" *)).
+    void pack_iob_ffs()
+    {
+        auto opt_out_attrs = [&](const dict<IdString, Property> &attrs) {
+            auto it = attrs.find(id_IOB);
+            if (it == attrs.end())
+                return false;
+            std::string v = it->second.as_string();
+            for (auto &c : v)
+                c = tolower(c);
+            return v == "false" || v == "0" || v == "no";
+        };
+        auto opt_out = [&](const CellInfo *ci) { return opt_out_attrs(ci->attrs); };
+        auto plain_ff = [&](const CellInfo *ff) {
+            return ff != nullptr && ff->type == id_SLG_FF && ff->cluster == ClusterId() &&
+                   text(ff, id_FF_TYPE) == "FDRE" && param(ff, id_INIT) == 0 && ff->getPort(id_CE) == nullptr &&
+                   ff->getPort(id_R) == nullptr && ff->getPort(id_CLK) != nullptr && !opt_out(ff);
+        };
+        auto is_gpio_pad = [&](const CellInfo *iob) {
+            if (iob->type != id_SLG_IOB || iob->attrs.count(ctx->id("CONTROL")) || opt_out(iob))
+                return false;
+            auto it = iob->attrs.find(ctx->id("BEL"));
+            if (it == iob->attrs.end())
+                return false;
+            BelId bel = ctx->getBelByNameStr(it->second.as_string());
+            if (bel == BelId())
+                return false;
+            Loc loc = ctx->getBelLocation(bel);
+            return gpio_index(loc.y, loc.x) >= 0;
+        };
+
+        std::vector<IdString> erase_ffs;
+        int n_out = 0, n_in = 0;
+
+        // First pass: output IOB FFs
+        for (auto &[name, ci] : ctx->cells) {
+            if (!is_gpio_pad(ci.get()))
+                continue;
+            if (!ci->ports.count(id_PAD) || ci->ports.count(id_OE) || ci->ports.count(id_IN0))
+                continue;
+            NetInfo *pad_net = ci->getPort(id_PAD);
+            if (pad_net == nullptr || pad_net->users.entries() != 1 || opt_out_attrs(pad_net->attrs))
+                continue;
+            CellInfo *ff = pad_net->driver.cell;
+            if (!plain_ff(ff) || pad_net->driver.port != id_Q)
+                continue;
+            NetInfo *d_net = ff->getPort(id_D);
+            NetInfo *clk_net = ff->getPort(id_CLK);
+            if (d_net == nullptr)
+                continue;
+            ci->disconnectPort(id_PAD);
+            ff->disconnectPort(id_D);
+            ff->disconnectPort(id_Q);
+            ff->disconnectPort(id_CLK);
+            ci->connectPort(id_PAD, d_net);
+            ci->params[id_OUT_FF] = Property(1);
+            iob_out_ff_clk[ci->name] = clk_net;
+            erase_ffs.push_back(ff->name);
+            n_out++;
+        }
+        for (IdString fn : erase_ffs)
+            ctx->cells.erase(fn);
+        erase_ffs.clear();
+
+        // Second pass: input IOB FFs
+        for (auto &[name, ci] : ctx->cells) {
+            if (!is_gpio_pad(ci.get()))
+                continue;
+            if (!ci->ports.count(id_IN0) || ci->ports.count(id_PAD) || ci->ports.count(id_OE))
+                continue;
+            NetInfo *in_net = ci->getPort(id_IN0);
+            if (in_net == nullptr || in_net->users.entries() != 1 || opt_out_attrs(in_net->attrs))
+                continue;
+            const PortRef &usr = *in_net->users.begin();
+            CellInfo *ff = usr.cell;
+            if (usr.port != id_D || !plain_ff(ff))
+                continue;
+            NetInfo *q_net = ff->getPort(id_Q);
+            NetInfo *clk_net = ff->getPort(id_CLK);
+            if (q_net == nullptr || opt_out_attrs(q_net->attrs))
+                continue;
+            ci->disconnectPort(id_IN0);
+            ff->disconnectPort(id_D);
+            ff->disconnectPort(id_Q);
+            ff->disconnectPort(id_CLK);
+            ci->connectPort(id_IN0, q_net);
+            ci->params[id_IN_FF] = Property(1);
+            iob_in_ff_clk[ci->name] = clk_net;
+            erase_ffs.push_back(ff->name);
+            n_in++;
+        }
+        for (IdString fn : erase_ffs)
+            ctx->cells.erase(fn);
+
+        if (n_out || n_in)
+            log_info("slg47910: packed %d output and %d input IOB flip-flop(s)\n", n_out, n_in);
     }
 
     // A flip-flop driven by a LUT goes in its LUT's cluster and takes D by the
@@ -1173,16 +1486,45 @@ struct SlgImpl : HimbaechelAPI
                 bits.pop_back();
             if (bits.empty())
                 continue;
-            // A bit leaves its site by one pin (its slice's xMUX): the last
-            // one's sum and carry out, both taken, are one too many. A bit past
-            // it that propagates nothing (P 0) has the carry out as its sum.
-            if (used(bits.back().o) && used(bits.back().co)) {
-                bits.push_back({nullptr, nullptr, bits.back().co, nullptr});
-                bits[bits.size() - 2].co = nullptr;
+            // A bit leaves its site by one pin (its slice's xMUX): if both a
+            // bit's sum (O) and carry-out (CO) have fabric users, split the
+            // chain there so a P=0 bit outputs CO cleanly and the rest restarts
+            // with carry_in = CO.
+            struct SubChain
+            {
+                std::vector<Bit> bits;
+                int ci_const;
+            };
+            std::vector<SubChain> subchains;
+            {
+                std::vector<Bit> cur;
+                int cur_ci = ci_const;
+                for (size_t i = 0; i < bits.size(); i++) {
+                    cur.push_back(bits[i]);
+                    if (i + 1 < bits.size() && used(bits[i].o) && used(bits[i].co)) {
+                        NetInfo *split_co = bits[i].co;
+                        cur.back().co = nullptr;
+                        cur.push_back({nullptr, nullptr, split_co, nullptr});
+                        subchains.push_back({std::move(cur), cur_ci});
+                        cur.clear();
+                        cur.push_back({nullptr, split_co, nullptr, nullptr});
+                        cur_ci = 0;
+                    }
+                }
+                if (!cur.empty()) {
+                    if (used(cur.back().o) && used(cur.back().co)) {
+                        cur.push_back({nullptr, nullptr, cur.back().co, nullptr});
+                        cur[cur.size() - 2].co = nullptr;
+                    }
+                    subchains.push_back({std::move(cur), cur_ci});
+                }
             }
-            if (bits.size() > 40)
+            for (auto &sc : subchains) {
+            std::vector<Bit> &sbits = sc.bits;
+            int sci_const = sc.ci_const;
+            if (sbits.size() > 40)
                 log_error("slg47910: the carry chain from %s is %zu bits long: a column holds 40\n",
-                          head->name.c_str(ctx), bits.size());
+                          head->name.c_str(ctx), sbits.size());
             chains++;
             CellInfo *root = nullptr;
             NetInfo *below = nullptr;
@@ -1197,9 +1539,9 @@ struct SlgImpl : HimbaechelAPI
                 if (cell != root)
                     root->constr_children.push_back(cell);
             };
-            for (int k = 0; k < int(bits.size()); k++) {
-                Bit &b = bits[k];
-                CellInfo *bit = ctx->createCell(ctx->idf("%s$bit%d", head->name.c_str(ctx), k), id_SLG_CARRY);
+            for (int k = 0; k < int(sbits.size()); k++) {
+                Bit &b = sbits[k];
+                CellInfo *bit = ctx->createCell(ctx->idf("%s$c%d$bit%d", head->name.c_str(ctx), chains, k), id_SLG_CARRY);
                 for (IdString port : {id_P, id_DI, id_CI})
                     bit->addInput(port);
                 bit->addOutput(id_O);
@@ -1208,10 +1550,10 @@ struct SlgImpl : HimbaechelAPI
                     root = bit;
                 join(bit, k, CARRY_Z + k % 4);
                 if (k == 0)
-                    bit->params[id_CI_CONST] = Property(ci_const);
+                    bit->params[id_CI_CONST] = Property(sci_const);
                 else
                     bit->connectPort(id_CI, below);
-                below = b.co ? b.co : k + 1 < int(bits.size()) ? ctx->createNet(ctx->idf("%s$co", bit->name.c_str(ctx))) : nullptr;
+                below = b.co ? b.co : k + 1 < int(sbits.size()) ? ctx->createNet(ctx->idf("%s$co", bit->name.c_str(ctx))) : nullptr;
                 if (below)
                     bit->connectPort(id_CO, below);
                 if (b.o)
@@ -1256,16 +1598,16 @@ struct SlgImpl : HimbaechelAPI
             // flip-flops' enable and reset, and its flip-flops share one enable
             // and one set/reset: a site whose flip-flops would want more leaves
             // them out, to take the sum by xMUX where they are.
-            for (int k0 = 0; k0 < int(bits.size()); k0 += 4) {
+            for (int k0 = 0; k0 < int(sbits.size()); k0 += 4) {
                 std::set<const NetInfo *> nets;
-                for (int k = k0; k < std::min(k0 + 4, int(bits.size())); k++) {
+                for (int k = k0; k < std::min(k0 + 4, int(sbits.size())); k++) {
                     nets.insert(gs[k]);
                     nets.insert(luts[k]->getPort(id_I5));
                 }
                 std::set<const NetInfo *> with_ffs = nets;
                 // and one enable, one set/reset, acting at once or on the clock
                 std::set<std::tuple<const NetInfo *, const NetInfo *, bool>> controls;
-                for (int k = k0; k < std::min(k0 + 4, int(bits.size())); k++)
+                for (int k = k0; k < std::min(k0 + 4, int(sbits.size())); k++)
                     if (ffs[k]) {
                         with_ffs.insert(ffs[k]->getPort(id_CE)), with_ffs.insert(ffs[k]->getPort(id_R));
                         controls.insert({ffs[k]->getPort(id_CE), ffs[k]->getPort(id_R),
@@ -1274,9 +1616,10 @@ struct SlgImpl : HimbaechelAPI
                 with_ffs.erase(nullptr);
                 if (with_ffs.size() > 4 || controls.size() > 1)
                     continue;
-                for (int k = k0; k < std::min(k0 + 4, int(bits.size())); k++)
+                for (int k = k0; k < std::min(k0 + 4, int(sbits.size())); k++)
                     if (ffs[k])
                         join(ffs[k], k, FF_Z + k % 4);
+            }
             }
         }
         for (CellInfo *c : carry4s)
@@ -1612,13 +1955,15 @@ struct SlgImpl : HimbaechelAPI
             log_info("slg47910: %d pairs of LUTs share a slice\n", pairs);
     }
 
-    // Distributed RAM primitives (RAM32X1S, RAM64X1S, RAM128X1S, RAM32X1D,
-    // RAM64X1D) pack onto the 40 memory-row L1 (RBB6M) sites as SLG_RAM cells.
+    // Distributed RAM (RAM32X1S, RAM64X1S, RAM128X1S, RAM32X1D, RAM64X1D,
+    // RAM32M) and shift-register LUTs (SRL16E, SRLC32E) pack onto the 40
+    // memory-row L1 (RBB6M) sites as SLG_RAM cells.
     void pack_rams()
     {
         std::vector<CellInfo *> rams;
         for (auto &[name, ci] : ctx->cells)
-            if (ci->type.in(id_RAM32X1S, id_RAM64X1S, id_RAM128X1S, id_RAM32X1D, id_RAM64X1D))
+            if (ci->type.in(id_RAM32X1S, id_RAM64X1S, id_RAM128X1S, id_RAM32X1D, id_RAM64X1D, id_RAM32M, id_SRL16E,
+                            id_SRLC32E))
                 rams.push_back(ci.get());
         if (rams.empty())
             return;
@@ -1636,8 +1981,8 @@ struct SlgImpl : HimbaechelAPI
             return const_net[val];
         };
 
-        auto init_to_hex = [](const CellInfo *ci, int nbits) -> std::string {
-            auto it = ci->params.find(id_INIT);
+        auto prop_to_bits = [](const CellInfo *ci, IdString key, int nbits) -> std::string {
+            auto it = ci->params.find(key);
             std::string bits(nbits, '0');
             if (it != ci->params.end()) {
                 const Property &p = it->second;
@@ -1646,7 +1991,6 @@ struct SlgImpl : HimbaechelAPI
                         if (p.str[i] == Property::S1)
                             bits[i] = '1';
                 } else {
-                    // Hex string (e.g. "0x..." or plain hex)
                     std::string s = p.as_string();
                     if (s.rfind("0x", 0) == 0 || s.rfind("0X", 0) == 0)
                         s = s.substr(2);
@@ -1664,8 +2008,13 @@ struct SlgImpl : HimbaechelAPI
                     }
                 }
             }
+            return bits;
+        };
+
+        auto bits_to_hex = [](const std::string &bits) -> std::string {
             static const char *HEX = "0123456789ABCDEF";
             std::string out = "0x";
+            int nbits = int(bits.size());
             for (int i = nbits - 4; i >= 0; i -= 4) {
                 int v = (bits[i] == '1') | ((bits[i + 1] == '1') << 1) | ((bits[i + 2] == '1') << 2) |
                         ((bits[i + 3] == '1') << 3);
@@ -1674,19 +2023,173 @@ struct SlgImpl : HimbaechelAPI
             return out;
         };
 
+        auto init_to_hex = [&](const CellInfo *ci, int nbits) -> std::string {
+            return bits_to_hex(prop_to_bits(ci, id_INIT, nbits));
+        };
+
+        static const IdString SL_I[4][5] = {
+                {id_A_I0, id_A_I1, id_A_I2, id_A_I3, id_A_I4},
+                {id_B_I0, id_B_I1, id_B_I2, id_B_I3, id_B_I4},
+                {id_C_I0, id_C_I1, id_C_I2, id_C_I3, id_C_I4},
+                {id_D_I0, id_D_I1, id_D_I2, id_D_I3, id_D_I4},
+        };
+        static const IdString SL_XI[4] = {id_A_XI, id_B_XI, id_C_XI, id_D_XI};
+        static const IdString SL_O[4] = {id_O_A, id_O_B, id_O_C, id_O_D};
+
+        auto norm_net = [&](NetInfo *n, int def_const = 0) -> NetInfo * {
+            if (n == nullptr)
+                return get_const(def_const);
+            if (n->driver.cell != nullptr) {
+                if (n->driver.cell->type == ctx->id("GND"))
+                    return get_const(0);
+                if (n->driver.cell->type == ctx->id("VCC"))
+                    return get_const(1);
+            }
+            return n;
+        };
+
+        auto wire_in = [&](CellInfo *dst, IdString p, NetInfo *n, int def_const = 0) {
+            dst->addInput(p);
+            dst->connectPort(p, norm_net(n, def_const));
+        };
+        auto wire_out = [&](CellInfo *dst, IdString p, NetInfo *n) {
+            if (n == nullptr)
+                return;
+            dst->addOutput(p);
+            dst->connectPort(p, n);
+        };
+
+        int packed_sites = 0;
+        std::vector<IdString> erase_cells;
+
         for (CellInfo *ci : rams) {
-            if (param(ci, id_IS_WCLK_INVERTED) != 0)
-                log_error("slg47910: %s has IS_WCLK_INVERTED=1, which is not supported\n", ci->name.c_str(ctx));
-
             IdString rtype = ci->type;
-            int nbits = rtype == id_RAM128X1S ? 128 : rtype.in(id_RAM64X1S, id_RAM64X1D) ? 64 : 32;
-            std::string init_hex = init_to_hex(ci, nbits);
-
             auto take = [&](IdString p) -> NetInfo * {
                 NetInfo *n = ci->getPort(p);
                 ci->disconnectPort(p);
                 return n;
             };
+
+            if (rtype == id_RAM32M) {
+                NetInfo *wclk = take(id_WCLK);
+                NetInfo *we = take(id_WE);
+                if (wclk == nullptr)
+                    log_error("slg47910: %s has no WCLK connected\n", ci->name.c_str(ctx));
+                bool wclk_inv = param(ci, id_IS_WCLK_INVERTED) != 0;
+
+                static const char *PORT_CH[4] = {"A", "B", "C", "D"};
+                static const IdString INIT_ID[4] = {id_INIT_A, id_INIT_B, id_INIT_C, id_INIT_D};
+                NetInfo *addr[4][5];
+                NetInfo *di[4][2];
+                NetInfo *dout[4][2];
+                std::string init64[4];
+                for (int sl = 0; sl < 4; sl++) {
+                    init64[sl] = prop_to_bits(ci, INIT_ID[sl], 64);
+                    for (int k = 0; k < 5; k++)
+                        addr[sl][k] = take(ctx->idf("ADDR%s[%d]", PORT_CH[sl], k));
+                    for (int b = 0; b < 2; b++) {
+                        di[sl][b] = take(ctx->idf("DI%s[%d]", PORT_CH[sl], b));
+                        dout[sl][b] = take(ctx->idf("DO%s[%d]", PORT_CH[sl], b));
+                    }
+                }
+                // Check the RBB6M 4-I4-pin constraint: WE + ADDR*[4] <= 4 distinct nets.
+                NetInfo *we_norm = norm_net(we, 0);
+                std::set<NetInfo *> i4_nets;
+                i4_nets.insert(we_norm);
+                NetInfo *a4_norm[4];
+                for (int sl = 0; sl < 4; sl++) {
+                    bool port_used = (sl == 3) || dout[sl][0] != nullptr || dout[sl][1] != nullptr;
+                    a4_norm[sl] = port_used ? norm_net(addr[sl][4], 0) : nullptr;
+                }
+                for (int sl = 0; sl < 4; sl++) {
+                    if (a4_norm[sl] == nullptr)
+                        a4_norm[sl] = a4_norm[3];
+                    i4_nets.insert(a4_norm[sl]);
+                }
+                if (i4_nets.size() > 4)
+                    log_error("slg47910: %s (RAM32M) uses %zu distinct nets on WE and ADDR*[4], but an RBB6M site has "
+                              "only 4 I4 pins (at least two ports must share ADDR[4])\n",
+                              ci->name.c_str(ctx), i4_nets.size());
+
+                for (int bp = 0; bp < 2; bp++) {
+                    CellInfo *sub = ctx->createCell(ctx->idf("%s$bp%d", ci->name.c_str(ctx), bp), id_SLG_RAM);
+                    sub->params[id_RAM_TYPE] = Property("RAM32M_BP");
+                    if (wclk_inv)
+                        sub->params[id_IS_WCLK_INVERTED] = Property(1);
+                    std::string bp_bits(128, '0');
+                    for (int sl = 0; sl < 4; sl++)
+                        for (int i = 0; i < 32; i++)
+                            bp_bits[32 * sl + i] = init64[sl][2 * i + bp];
+                    sub->params[id_INIT] = Property(bits_to_hex(bp_bits));
+                    sub->addInput(id_CLK);
+                    sub->connectPort(id_CLK, wclk);
+                    wire_in(sub, id_WE, we_norm);
+                    for (int sl = 0; sl < 4; sl++) {
+                        for (int k = 0; k < 4; k++)
+                            wire_in(sub, SL_I[sl][k], addr[sl][k]);
+                        wire_in(sub, SL_I[sl][4], a4_norm[sl]);
+                        wire_in(sub, SL_XI[sl], di[sl][bp]);
+                        wire_out(sub, SL_O[sl], dout[sl][bp]);
+                    }
+                    packed_sites++;
+                }
+                erase_cells.push_back(ci->name);
+                continue;
+            }
+
+            if (rtype.in(id_SRL16E, id_SRLC32E)) {
+                bool is32 = rtype == id_SRLC32E;
+                bool clk_inv = param(ci, id_IS_CLK_INVERTED) != 0;
+                std::string init_hex = init_to_hex(ci, is32 ? 32 : 16);
+                NetInfo *clk = take(id_CLK);
+                NetInfo *ce = take(id_CE);
+                NetInfo *d = take(id_D);
+                NetInfo *q = take(id_Q);
+                NetInfo *a[5] = {};
+                if (is32) {
+                    NetInfo *q31 = take(id_Q31);
+                    if (q31 != nullptr && q31->users.entries() > 0)
+                        log_error("slg47910: %s: SRLC32E Q31 output to fabric is not supported\n", ci->name.c_str(ctx));
+                    for (int k = 0; k < 5; k++)
+                        a[k] = take(ctx->idf("A[%d]", k));
+                } else {
+                    a[0] = take(id_A0);
+                    a[1] = take(id_A1);
+                    a[2] = take(id_A2);
+                    a[3] = take(id_A3);
+                }
+                if (clk == nullptr)
+                    log_error("slg47910: %s has no CLK connected\n", ci->name.c_str(ctx));
+
+                ci->ports.clear();
+                ci->type = id_SLG_RAM;
+                ci->params[id_RAM_TYPE] = Property(rtype.str(ctx));
+                ci->params[id_INIT] = Property(init_hex);
+                if (clk_inv)
+                    ci->params[id_IS_CLK_INVERTED] = Property(1);
+                ci->addInput(id_CLK);
+                ci->connectPort(id_CLK, clk);
+                wire_in(ci, id_WE, ce, 1);
+                wire_in(ci, id_D_XI, d);
+                if (is32) {
+                    for (int sl : {2, 3})
+                        for (int k = 0; k < 4; k++)
+                            wire_in(ci, SL_I[sl][k], a[k]);
+                    wire_in(ci, id_C_XI, a[4]);
+                    wire_out(ci, id_OMUX_C, q);
+                } else {
+                    for (int k = 0; k < 4; k++)
+                        wire_in(ci, SL_I[3][k], a[k]);
+                    wire_out(ci, id_O_D, q);
+                }
+                packed_sites++;
+                continue;
+            }
+
+            bool wclk_inv = param(ci, id_IS_WCLK_INVERTED) != 0;
+            int nbits = rtype == id_RAM128X1S ? 128 : rtype.in(id_RAM64X1S, id_RAM64X1D) ? 64 : 32;
+            std::string init_hex = init_to_hex(ci, nbits);
+
             NetInfo *wclk = take(id_WCLK);
             NetInfo *we = take(id_WE);
             NetInfo *d = take(id_D);
@@ -1702,107 +2205,91 @@ struct SlgImpl : HimbaechelAPI
             ci->type = id_SLG_RAM;
             ci->params[id_RAM_TYPE] = Property(rtype.str(ctx));
             ci->params[id_INIT] = Property(init_hex);
-
-            auto wire_in = [&](IdString p, NetInfo *n) {
-                ci->addInput(p);
-                int c = -1;
-                if (n != nullptr && n->driver.cell != nullptr) {
-                    if (n->driver.cell->type == ctx->id("GND"))
-                        c = 0;
-                    else if (n->driver.cell->type == ctx->id("VCC"))
-                        c = 1;
-                }
-                if (n == nullptr)
-                    n = get_const(0);
-                else if (c >= 0)
-                    n = get_const(c);
-                ci->connectPort(p, n);
-            };
-            auto wire_out = [&](IdString p, NetInfo *n) {
-                if (n == nullptr)
-                    return;
-                ci->addOutput(p);
-                ci->connectPort(p, n);
-            };
-            static const IdString SL_I[4][5] = {
-                    {id_A_I0, id_A_I1, id_A_I2, id_A_I3, id_A_I4},
-                    {id_B_I0, id_B_I1, id_B_I2, id_B_I3, id_B_I4},
-                    {id_C_I0, id_C_I1, id_C_I2, id_C_I3, id_C_I4},
-                    {id_D_I0, id_D_I1, id_D_I2, id_D_I3, id_D_I4},
-            };
+            if (wclk_inv)
+                ci->params[id_IS_WCLK_INVERTED] = Property(1);
 
             if (wclk == nullptr)
                 log_error("slg47910: %s has no WCLK connected\n", ci->name.c_str(ctx));
             ci->addInput(id_CLK);
             ci->connectPort(id_CLK, wclk);
-            wire_in(id_WE, we);
+            wire_in(ci, id_WE, we);
 
             if (rtype == id_RAM32X1S) {
                 for (int k = 0; k < 5; k++)
-                    wire_in(SL_I[3][k], a[k]);
-                wire_in(id_D_XI, d);
-                wire_out(id_O_D, o);
+                    wire_in(ci, SL_I[3][k], a[k]);
+                wire_in(ci, id_D_XI, d);
+                wire_out(ci, id_O_D, o);
             } else if (rtype == id_RAM64X1S) {
                 for (int sl : {2, 3})
                     for (int k = 0; k < 5; k++)
-                        wire_in(SL_I[sl][k], a[k]);
-                wire_in(id_C_XI, a[5]);
-                wire_in(id_D_XI, d);
-                wire_out(id_OMUX_C, o);
+                        wire_in(ci, SL_I[sl][k], a[k]);
+                wire_in(ci, id_C_XI, a[5]);
+                wire_in(ci, id_D_XI, d);
+                wire_out(ci, id_OMUX_C, o);
             } else if (rtype == id_RAM128X1S) {
                 for (int sl = 0; sl < 4; sl++)
                     for (int k = 0; k < 5; k++)
-                        wire_in(SL_I[sl][k], a[k]);
-                wire_in(id_A_XI, a[5]);
-                wire_in(id_B_XI, a[6]);
-                wire_in(id_C_XI, a[5]);
-                wire_in(id_D_XI, d);
-                wire_out(id_OMUX_B, o);
+                        wire_in(ci, SL_I[sl][k], a[k]);
+                wire_in(ci, id_A_XI, a[5]);
+                wire_in(ci, id_B_XI, a[6]);
+                wire_in(ci, id_C_XI, a[5]);
+                wire_in(ci, id_D_XI, d);
+                wire_out(ci, id_OMUX_B, o);
             } else if (rtype == id_RAM32X1D) {
                 for (int k = 0; k < 5; k++) {
-                    wire_in(SL_I[3][k], a[k]);
-                    wire_in(SL_I[2][k], dpra[k]);
+                    wire_in(ci, SL_I[3][k], a[k]);
+                    wire_in(ci, SL_I[2][k], dpra[k]);
                 }
-                wire_in(id_C_XI, d);
-                wire_in(id_D_XI, d);
-                wire_out(id_O_D, spo);
-                wire_out(id_O_C, dpo);
+                wire_in(ci, id_C_XI, d);
+                wire_in(ci, id_D_XI, d);
+                wire_out(ci, id_O_D, spo);
+                wire_out(ci, id_O_C, dpo);
             } else if (rtype == id_RAM64X1D) {
                 for (int sl : {2, 3})
                     for (int k = 0; k < 5; k++)
-                        wire_in(SL_I[sl][k], a[k]);
+                        wire_in(ci, SL_I[sl][k], a[k]);
                 for (int sl : {0, 1})
                     for (int k = 0; k < 5; k++)
-                        wire_in(SL_I[sl][k], dpra[k]);
-                wire_in(id_A_XI, dpra[5]);
-                wire_in(id_B_XI, d);
-                wire_in(id_C_XI, a[5]);
-                wire_in(id_D_XI, d);
-                wire_out(id_OMUX_C, spo);
-                wire_out(id_OMUX_A, dpo);
+                        wire_in(ci, SL_I[sl][k], dpra[k]);
+                wire_in(ci, id_A_XI, dpra[5]);
+                wire_in(ci, id_B_XI, d);
+                wire_in(ci, id_C_XI, a[5]);
+                wire_in(ci, id_D_XI, d);
+                wire_out(ci, id_OMUX_C, spo);
+                wire_out(ci, id_OMUX_A, dpo);
             }
+            packed_sites++;
         }
-        log_info("slg47910: packed %zu distributed RAM cell(s)\n", rams.size());
+        for (IdString cn : erase_cells)
+            ctx->cells.erase(cn);
+        if (packed_sites > int(memory_sites.size()))
+            log_error("slg47910: design needs %d memory sites (RAM/SRL), but SLG47910 has only %zu\n", packed_sites,
+                      memory_sites.size());
+        log_info("slg47910: packed %d distributed RAM / SRL memory site(s)\n", packed_sites);
     }
 
     void pack() override
     {
         for (auto &[name, ci] : ctx->cells) {
             std::string type = ci->type.str(ctx);
-            bool supported_ram = ci->type.in(id_RAM32X1S, id_RAM64X1S, id_RAM128X1S, id_RAM32X1D, id_RAM64X1D);
+            bool supported_ram = ci->type.in(id_RAM32X1S, id_RAM64X1S, id_RAM128X1S, id_RAM32X1D, id_RAM64X1D,
+                                             id_RAM32M, id_SRL16E, id_SRLC32E);
             if ((type.rfind("MUXF", 0) == 0 && type != "MUXF7" && type != "MUXF8") ||
                 (type.rfind("RAM", 0) == 0 && !supported_ram) ||
-                type.rfind("SRL", 0) == 0 || type.rfind("RAMB", 0) == 0 || type.rfind("PLL", 0) == 0 ||
-                type.rfind("MMCM", 0) == 0)
+                (type.rfind("SRL", 0) == 0 && !supported_ram) || type.rfind("RAMB", 0) == 0 ||
+                type.rfind("PLL", 0) == 0 || type.rfind("MMCM", 0) == 0)
                 log_error("slg47910: %s (%s) is not supported yet\n",
                           name.c_str(ctx), type.c_str());
         }
         read_pins();
+        scan_pll();
         pack_io();
         pack_rams();
         pack_luts();
         pack_ffs();
         pack_fabric_clocks();
+        pack_inverted_clocks();
+        pack_iob_ffs();
         pack_muxf();
         pack_carry();
         pair_ffs();
@@ -1837,6 +2324,7 @@ struct SlgImpl : HimbaechelAPI
             ffs += ci->type == id_SLG_FF &&
                    (ci->cluster == ClusterId() || getClusterRootCell(ci->cluster)->type != id_SLG_LUT);
         }
+        num_rams = rams;
         int demand = luts + (ffs + 1) / 2, free = sites - (carry + 3) / 4 - muxf8 - rams;
         slices = std::clamp((5 * demand + 4 * free - 1) / (4 * std::max(free, 1)), 2, 4);
         log_info("slg47910: %d slices of logic in %d sites: at most %d slices a site\n", demand, free, slices);
@@ -1933,6 +2421,28 @@ struct SlgImpl : HimbaechelAPI
                     bound_at(at, CARRY_Z + sl) || bound_at(at, LUTL_Z + sl))
                     return fail("distributed RAM owns its memory site exclusively");
             return true;
+        }
+        // Keep at least num_rams of the 40 memory (L1) sites free of logic so
+        // placer_heap cannot starve SLG_RAM cells of empty L1 sites.
+        if (num_rams > 0 && memory_site_set.count({at.x, at.y})) {
+            auto site_has_logic = [&](Loc s) {
+                for (int k = 0; k < 3; k++)
+                    if (bound_at(s, MUXF_Z + k) != nullptr)
+                        return true;
+                for (int sl = 0; sl < 4; sl++)
+                    if (bound_at(s, sl) || bound_at(s, FF_Z + sl) || bound_at(s, OFF_Z + sl) ||
+                        bound_at(s, CARRY_Z + sl) || bound_at(s, LUTL_Z + sl))
+                        return true;
+                return false;
+            };
+            if (site_has_logic(at)) {
+                int used_mem_by_logic = 0;
+                for (Loc ms : memory_sites)
+                    if (bound_at(ms, RAM_Z) == nullptr && site_has_logic(ms))
+                        used_mem_by_logic++;
+                if (used_mem_by_logic > int(memory_sites.size()) - num_rams)
+                    return fail("memory site reserved for distributed RAM");
+            }
         }
         int busy = 0;
         bool logic = false;
@@ -2284,7 +2794,8 @@ struct SlgImpl : HimbaechelAPI
             f << (first ? "\n" : ",\n") << "  {\"name\":\"" << json_escape(name.str(ctx)) << "\",\"port\":\""
               << json_escape(port) << "\",\"net\":\"" << json_escape(net_of(ci.get(), id_PAD)) << "\",\"token\":\""
               << text(ci.get(), id_CLK_TOKEN) << "\",\"side\":\"" << text(ci.get(), id_CLK_SIDE)
-              << "\",\"domain\":" << param(ci.get(), id_CLK_DOMAIN) << "}";
+              << "\",\"domain\":" << param(ci.get(), id_CLK_DOMAIN) << ",\"inverted\":" << param(ci.get(), id_CLK_INV)
+              << "}";
             first = false;
         }
 
@@ -2326,6 +2837,20 @@ struct SlgImpl : HimbaechelAPI
             WireId pad = ctx->getBelPinWire(ci->bel, id_PAD);
             WireId route = uphill_bound(uphill_bound(pad));
             WireId oe = uphill_bound(uphill_bound(ctx->getBelPinWire(ci->bel, id_OE)));
+            bool out_ff = param(ci.get(), id_OUT_FF) != 0;
+            bool in_ff = param(ci.get(), id_IN_FF) != 0;
+            int out_dom = 0;
+            if (out_ff && iob_out_ff_clk.count(ci->name)) {
+                std::string cnet = iob_out_ff_clk.at(ci->name)->name.str(ctx);
+                out_dom = domains.count(cnet) ? domains.at(cnet) : 0;
+            } else if (type == PORT_IN) {
+                out_dom = output_domain(ci.get(), domains);
+            }
+            int in_dom = 0;
+            if (in_ff && iob_in_ff_clk.count(ci->name)) {
+                std::string cnet = iob_in_ff_clk.at(ci->name)->name.str(ctx);
+                in_dom = domains.count(cnet) ? domains.at(cnet) : 0;
+            }
             f << (first ? "\n" : ",\n") << "  {\"name\":\"" << json_escape(name.str(ctx)) << "\",\"gx\":" << loc.x
               << ",\"gy\":" << loc.y << ",\"dir\":\"" << dir << "\",\"pad_in_pin\":" << in_pin(ci->bel, id_PAD)
               << ",\"pad_in_sm\":\""
@@ -2333,8 +2858,9 @@ struct SlgImpl : HimbaechelAPI
               << json_escape(net_of(ci.get(), id_PAD)) << "\",\"control\":" << int(ci->attrs.count(ctx->id("CONTROL")))
               << ",\"bram\":" << int(is_bram_pad(loc.y, loc.x))
               << ",\"oe_sm\":\"" << (oe == WireId() ? "" : ctx->getWireName(oe).str(ctx)) << "\",\"oe_net\":\""
-              << json_escape(net_of(ci.get(), id_OE)) << "\",\"domain\":"
-              << (type == PORT_IN ? output_domain(ci.get(), domains) : 0) << ",\"inputs\":[";
+              << json_escape(net_of(ci.get(), id_OE)) << "\",\"domain\":" << out_dom
+              << ",\"out_ff\":" << int(out_ff) << ",\"in_ff\":" << int(in_ff) << ",\"in_ff_domain\":" << in_dom
+              << ",\"inputs\":[";
             // the pad's inputs the fabric reads (what it reads, what the chip states)
             bool any = false;
             for (int k = 0; k < 2; k++)
@@ -2383,6 +2909,9 @@ struct SlgImpl : HimbaechelAPI
     HimbaechelHelpers h;
     pool<IdString> resting;
     int slices = 2;
+    int num_rams = 0;
+    std::vector<Loc> memory_sites;
+    std::set<std::pair<int, int>> memory_site_set;
     std::map<std::pair<int, int>, std::pair<int, int>> site_above;
     std::pair<int, int> column_foot;
 };
