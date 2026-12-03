@@ -5934,15 +5934,26 @@ struct FasmBackend
                 // Which reference clock pins of a channel carry a clock, as
                 // Vivado states it (mgtrefclk1_USED TRUE for the PCIe core's
                 // clock on GTREFCLK1): a pin tied to a constant carries none.
+                auto carries_clock = [&](const char *port) {
+                    const NetInfo *net = ci->getPort(ctx->id(port));
+                    return net != nullptr && net->driver.cell != nullptr && !usplus_constant(net);
+                };
                 if (ci->type.str(ctx) == "GTYE4_CHANNEL_GTYE4_CHANNEL") {
-                    auto carries_clock = [&](const char *port) {
-                        const NetInfo *net = ci->getPort(ctx->id(port));
-                        return net != nullptr && net->driver.cell != nullptr && !usplus_constant(net);
-                    };
                     out << element << ".mgtrefclk0_USED." << (carries_clock("GTREFCLK0") ? "TRUE" : "FALSE") << std::endl;
                     out << element << ".mgtrefclk1_USED." << (carries_clock("GTREFCLK1") ? "TRUE" : "FALSE") << std::endl;
                     for (const char *other : {"northrefclk0", "northrefclk1", "southrefclk0", "southrefclk1"})
                         out << element << "." << other << "_USED.FALSE" << std::endl;
+                } else if (ci->type.str(ctx) == "GTYE4_COMMON_GTYE4_COMMON") {
+                    static const char *const com0_ports[6] = {"GTREFCLK00",      "GTREFCLK10",      "GTNORTHREFCLK00",
+                                                              "GTNORTHREFCLK10", "GTSOUTHREFCLK00", "GTSOUTHREFCLK10"};
+                    static const char *const com2_ports[6] = {"GTREFCLK01",      "GTREFCLK11",      "GTNORTHREFCLK01",
+                                                              "GTNORTHREFCLK11", "GTSOUTHREFCLK01", "GTSOUTHREFCLK11"};
+                    for (int i = 0; i < 6; i++) {
+                        out << element << ".com0_refclkout_" << i << "_USED."
+                            << (carries_clock(com0_ports[i]) ? "TRUE" : "FALSE") << std::endl;
+                        out << element << ".com2_refclkout_" << i << "_USED."
+                            << (carries_clock(com2_ports[i]) ? "TRUE" : "FALSE") << std::endl;
+                    }
                 }
                 for (auto &param : ci->params) {
                     const std::string name = param.first.str(ctx);

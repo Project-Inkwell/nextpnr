@@ -47,7 +47,7 @@ NEXTPNR_NAMESPACE_BEGIN
 namespace {
 constexpr int DEFAULT_MAX_PASSES = 8;
 // How far out (in tiles) to look for a free LUT bel to host a buffer.
-constexpr int PLACE_SEARCH_RADIUS = 12;
+constexpr int PLACE_SEARCH_RADIUS = 24;
 // Hold deficits up to this are fixed by a routing detour (no cell); larger ones
 // by a feedthrough LUT.  A detour adds pure interconnect delay, so it is the
 // cheaper fix when a few extra hops suffice; beyond that a buffer is more
@@ -559,6 +559,7 @@ void XilinxImpl::fixup_hold()
             CellInfo *buf;
             IdString sink_cell;
             Loc origin;
+            Loc src_origin;
             std::vector<PortRef> moved; // the sink's port and the ports moved with it, for the undo paths
         };
         std::vector<Pending> pending;
@@ -663,7 +664,8 @@ void XilinxImpl::fixup_hold()
                 continue;
             }
 
-            pending.push_back({buf, t.sink_cell, ctx->getBelLocation(sink->bel), group});
+            Loc src_origin = source_is_placed ? ctx->getBelLocation(net->driver.cell->bel) : ctx->getBelLocation(sink->bel);
+            pending.push_back({buf, t.sink_cell, ctx->getBelLocation(sink->bel), src_origin, group});
             touched_nets.insert(net->name);
             total_buffers++;
         }
@@ -677,10 +679,13 @@ void XilinxImpl::fixup_hold()
             ctx->assignArchInfo();
             assign_cell_tags();
 
-            // Place each buffer near its sink; on the rare failure, undo the
-            // splice so the netlist stays consistent.
+            // Place each buffer near its sink (falling back to its source when
+            // the sink is a large hard block with no free SLICE tiles nearby);
+            // on the rare failure, undo the splice so the netlist stays consistent.
             for (auto &p : pending) {
                 BelId bel = place_hold_buffer(this, ctx, p.buf, p.origin);
+                if (bel == BelId())
+                    bel = place_hold_buffer(this, ctx, p.buf, p.src_origin);
                 if (bel != BelId()) {
                     placed++;
                     continue;

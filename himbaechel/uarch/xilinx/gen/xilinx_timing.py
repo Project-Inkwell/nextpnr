@@ -42,6 +42,10 @@ CELLS = {
     "SLICE_FFX": ([("FDRE", "SLICEL/AFF")], True),
     "CARRY4": ([("CARRY4", "SLICEL/CARRY4")], True),
     "SELMUX2_1": ([("MUXF7", "SLICEL/F7AMUX")], True),
+    # The hard blocks, where the directory times them: their clock-to-outs and
+    # checks at the fabric's pins.
+    "GTYE4_CHANNEL_GTYE4_CHANNEL": ([("GTYE4_CHANNEL", "GTYE4_CHANNEL/GTYE4_CHANNEL")], True),
+    "PCIE40E4_PCIE40E4": ([("PCIE40E4", "PCIE40E4/PCIE40E4")], True),
 }
 # Block RAM, a variant per write and read mode (true or simple dual port)
 # and per port's WRITE_MODE; the directory times the write modes alike.
@@ -59,6 +63,16 @@ EDGES = {"posedge": ClockEdge.RISING, "negedge": ClockEdge.FALLING}
 # A site pip's delay without --timing (the generator's SITE_NULL), in ps: a
 # site arc the directory lacks keeps it.
 STUB = 20
+
+# A row buffer's delay tap. nextpnr sets VAL1 on a row buffer it feeds from an
+# even CLK_CMT_DRVR_TRI_ESD (fasm.cc, row_buffer_tap), so that pip carries one
+# tap step, in ps [fast min, fast max, slow min, slow max]. Measured from
+# Vivado's SDF of one design built with its clocks timed (taps set) and
+# untimed (all VAL0), on the same routes, on the xcku3p's -2 grade. VAL2 and
+# VAL3 are two and three steps. Every grade takes the -2 grade's step.
+TAP_STEP = [95, 103, 165, 179]
+EVEN_ESD = re.compile(r"CLK_CMT_DRVR_TRI_ESD_\d*[02468]_CLK_OUT_SCHMITT_B")
+ROW_BUFFER_IN = re.compile(r"CLK_BUFCE_ROW_FSR_\d+_CLK_IN")
 
 
 def value(quad):
@@ -148,6 +162,8 @@ class TimingDir:
         """A tile pip's class; where no grade times it, the quad `fallback`
         (X-Ray's delays) in every grade."""
         delays = self.timed(self.pips[tile_type].get((src, dst)))
+        if delays and EVEN_ESD.fullmatch(src) and ROW_BUFFER_IN.fullmatch(dst):
+            delays = {g: [d + s for d, s in zip(q, TAP_STEP)] for g, q in delays.items()}
         if delays:
             return self.pip_class(delays, self.in_cap[tile_type][(src, dst)])
         self.missing["tile pips"].add((tile_type, src, dst))
