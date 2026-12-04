@@ -213,9 +213,7 @@ bool is_bram_pad(int row, int col)
 // table 10: N out0 the north write clock, out1 its read clock; S the south's),
 // each through a clock mux that takes one of the clock inputs: the pin file
 // names an output port that carries a clock input's net. The vendor's builds
-// set CLK_4..CLK_7 for N out0, N out1, S out0, S out1 (Kraken's design set
-// bramctl: each side's write and read clock on the oscillator or on a
-// loopback clock, every pair of them).
+// set CLK_4..CLK_7 for N out0, N out1, S out0, S out1.
 const std::map<std::string, int> &bram_clock_names()
 {
     static const std::map<std::string, int> t = {

@@ -139,18 +139,17 @@ def main():
             aliases.setdefault(nid, []).append((x, y, name))
         return name
 
-    # The fabric's timing as the vendor states it, read by Kraken and checked
-    # against the vendor's routes (timing.json, from Kraken's export by
-    # tools/kraken_timing.py): per pip a class, its delay and the wire's it
-    # drives together, per speed grade; the timed grade first, the default.
+    # The fabric's timing as the vendor states it (timing.json): per pip a
+    # class, its delay and the wire's it drives together, per speed grade; the
+    # timed grade first, the default.
     timing = json.load(open(os.path.join(args.db, "slg47910", "timing.json")))
     grades = timing["grades"]
     chip.set_speed_grades(grades)
     pip_class = timing["pips"]
 
     # The way out of a logic site: from an output pin to the first wire a
-    # net takes, its delay as the vendor's routes show it (Kraken's rule #34,
-    # `out:<layer>/<type>/o<port>><wire>`, timing.json's `outputs`), the
+    # net takes, its delay as the vendor's routes show it
+    # (`out:<layer>/<type>/o<port>><wire>`, timing.json's `outputs`), the
     # pin's own and the wire's together. The site's outputs are O26 on, port 0
     # first.
     outputs = timing["outputs"]
