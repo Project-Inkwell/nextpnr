@@ -5621,8 +5621,55 @@ struct FasmBackend
             for (auto &setting : entry.second)
                 write(setting);
         }
+        if (type == "BUFCE_LEAF" && leaf_clock_inverted(ni, pip))
+            write("IINV.INVERT.TRUE");
         if (type == "BUFCE_ROW_FSR" || type == "BUFCE_ROW")
             write("GCLK_TEST_DELAY.DELAY." + row_buffer_tap(ni, pip));
+    }
+
+    // Horizontal clock-region repeaters (HDISTR/HROUTE L<->R and RCLK_HDIO
+    // HROUTE_L/R -> MUX) and vertical spine receivers (VDISTR/VROUTE ->
+    // *_SCHMITT_B, and CMT_L VDISTR/VROUTE -> MUX) invert the clock in
+    // silicon. Vivado's bitgen toggles BUFCE_LEAF.IINV on every leaf reached
+    // through an odd number of such inversions so all leaves stay in phase.
+    bool usplus_pip_inverts(PipId pip)
+    {
+        const auto &pd = chip_pip_info(ctx->chip_info, pip);
+        if (pd.flags != PIP_TILE_ROUTING)
+            return false;
+        const auto &ti = chip_tile_info(ctx->chip_info, pip.tile);
+        std::string tt = IdString(ti.type_name).str(ctx);
+        std::string src = IdString(ti.wires[pd.src_wire].name).str(ctx);
+        std::string dst = IdString(ti.wires[pd.dst_wire].name).str(ctx);
+        auto starts = [](const std::string &s, const char *p) { return s.rfind(p, 0) == 0; };
+        if ((starts(src, "CLK_HDISTR_L") && starts(dst, "CLK_HDISTR_R")) ||
+            (starts(src, "CLK_HDISTR_R") && starts(dst, "CLK_HDISTR_L")) ||
+            (starts(src, "CLK_HROUTE_L") && starts(dst, "CLK_HROUTE_R")) ||
+            (starts(src, "CLK_HROUTE_R") && starts(dst, "CLK_HROUTE_L")))
+            return true;
+        if (tt == "RCLK_HDIO" && (starts(src, "CLK_HROUTE_L") || starts(src, "CLK_HROUTE_R")) &&
+            starts(dst, "CLK_CMT_MUX_"))
+            return true;
+        if ((starts(src, "CLK_VDISTR_") || starts(src, "CLK_VROUTE_")) &&
+            (dst.find("SCHMITT_B") != std::string::npos || (tt == "CMT_L" && starts(dst, "CLK_CMT_MUX_"))))
+            return true;
+        return false;
+    }
+
+    bool leaf_clock_inverted(const NetInfo *ni, PipId through)
+    {
+        bool inv = false;
+        WireId w = ctx->getPipSrcWire(through);
+        for (int hops = 0; hops < 256; hops++) {
+            auto it = ni->wires.find(w);
+            if (it == ni->wires.end() || it->second.pip == PipId())
+                break;
+            PipId p = it->second.pip;
+            if (usplus_pip_inverts(p))
+                inv = !inv;
+            w = ctx->getPipSrcWire(p);
+        }
+        return inv;
     }
 
     // A row buffer's delay tap (VAL0 to VAL7), which Vivado sets to even out a
@@ -5873,6 +5920,172 @@ struct FasmBackend
         }
     }
 
+    // Each UltraRAM's settings and optional input inverters, as Vivado states
+    // them (functions_uram_uram_ft.json / functions_uram_uram_delay_ft.json).
+    void write_usplus_urams()
+    {
+        const IdString id_uram = ctx->id("BEL_URAM288");
+        static const std::vector<std::pair<const char *, const char *>> defaults = {
+                {"AUTO_SLEEP_LATENCY", "8"},    {"BWE_MODE_A", "PARITY_INTERLEAVED"},
+                {"BWE_MODE_B", "PARITY_INTERLEAVED"}, {"CASCADE_ORDER_A", "NONE"},
+                {"CASCADE_ORDER_B", "NONE"},    {"EN_AUTO_SLEEP_MODE", "FALSE"},
+                {"EN_ECC_RD_A", "FALSE"},       {"EN_ECC_RD_B", "FALSE"},
+                {"EN_ECC_WR_A", "FALSE"},       {"EN_ECC_WR_B", "FALSE"},
+                {"IREG_PRE_A", "FALSE"},        {"IREG_PRE_B", "FALSE"},
+                {"OREG_A", "FALSE"},            {"OREG_B", "FALSE"},
+                {"OREG_ECC_A", "FALSE"},        {"OREG_ECC_B", "FALSE"},
+                {"REG_CAS_A", "FALSE"},         {"REG_CAS_B", "FALSE"},
+                {"RST_MODE_A", "SYNC"},         {"RST_MODE_B", "SYNC"},
+                {"USE_EXT_CE_A", "FALSE"},      {"USE_EXT_CE_B", "FALSE"},
+        };
+        static const std::vector<std::pair<const char *, const char *>> inverters = {
+                {"IS_CLK_INVERTED", "URAM_OPTINV_INST_CLK"},
+                {"IS_EN_A_INVERTED", "URAM_OPTINV_INST_EN_A"},
+                {"IS_EN_B_INVERTED", "URAM_OPTINV_INST_EN_B"},
+                {"IS_RDB_WR_A_INVERTED", "URAM_OPTINV_INST_RDB_WR_A"},
+                {"IS_RDB_WR_B_INVERTED", "URAM_OPTINV_INST_RDB_WR_B"},
+                {"IS_RST_A_INVERTED", "URAM_OPTINV_INST_RST_A"},
+                {"IS_RST_B_INVERTED", "URAM_OPTINV_INST_RST_B"},
+        };
+        for (auto &cell : ctx->cells) {
+            CellInfo *ci = cell.second.get();
+            if (ci->type != id_uram || ci->bel == BelId())
+                continue;
+            const std::string element = usplus_element(ci->bel);
+            const std::string site_prefix = element.substr(0, element.rfind('.'));
+            for (auto &d : defaults)
+                if (!ci->params.count(ctx->id(d.first)))
+                    out << element << "." << d.first << "." << d.second << std::endl;
+            for (const char *v : {"SELF_ADDR_A", "SELF_ADDR_B"})
+                if (!ci->params.count(ctx->id(v)))
+                    out << element << "." << v << "[10:0] = 11'b00000000000" << std::endl;
+            for (const char *v : {"SELF_MASK_A", "SELF_MASK_B"})
+                if (!ci->params.count(ctx->id(v)))
+                    out << element << "." << v << "[10:0] = 11'b11111111111" << std::endl;
+            for (auto &inv : inverters) {
+                const bool inverted = int_or_default(ci->params, ctx->id(inv.first), 0) != 0;
+                out << site_prefix << "." << inv.second << ".INVERT." << (inverted ? "TRUE" : "FALSE") << std::endl;
+            }
+            for (auto &param : ci->params) {
+                const std::string name = param.first.str(ctx);
+                if (boost::starts_with(name, "IS_") && boost::ends_with(name, "_INVERTED"))
+                    continue;
+                const Property &value = param.second;
+                if (name == "SELF_ADDR_A" || name == "SELF_ADDR_B" || name == "SELF_MASK_A" || name == "SELF_MASK_B") {
+                    out << element << "." << name << "[10:0] = 11'b";
+                    int64_t v = value.as_int64();
+                    for (int i = 10; i >= 0; i--)
+                        out << (((v >> i) & 1) ? '1' : '0');
+                    out << std::endl;
+                } else {
+                    out << element << "." << name << "."
+                        << (value.is_string ? value.as_string() : std::to_string(value.as_int64())) << std::endl;
+                }
+            }
+        }
+    }
+
+    // Each UltraScale+ DSP48E2 site's sub-BEL settings and 30 input inverters,
+    // read from its cluster root (DSP_ALU) as functions_dsp.json expects.
+    void write_usplus_dsps()
+    {
+        const IdString id_dsp_alu = ctx->id("DSP_ALU");
+        auto pstr = [&](const CellInfo *ci, const char *name, const char *def) {
+            return str_or_default(ci->params, ctx->id(name), def);
+        };
+        auto pint = [&](const CellInfo *ci, const char *name, int def) {
+            return int_or_default(ci->params, ctx->id(name), def);
+        };
+        auto emit_vec48 = [&](const std::string &prefix, const CellInfo *ci, const char *name, uint64_t def) {
+            out << prefix << "." << name << "[47:0] = 48'b";
+            auto it = ci->params.find(ctx->id(name));
+            if (it != ci->params.end() && !it->second.is_string) {
+                for (int i = 47; i >= 0; i--)
+                    out << ((i < int(it->second.str.size()) && it->second.str.at(i) == '1') ? '1' : '0');
+            } else {
+                uint64_t v = def;
+                for (int i = 47; i >= 0; i--)
+                    out << (((v >> i) & 1) ? '1' : '0');
+            }
+            out << std::endl;
+        };
+        for (auto &cell : ctx->cells) {
+            CellInfo *ci = cell.second.get();
+            if (ci->type != id_dsp_alu || ci->bel == BelId())
+                continue;
+            const std::string element = usplus_element(ci->bel);
+            const std::string site = element.substr(0, element.rfind('.'));
+            auto set_s = [&](const char *bel, const char *attr, const std::string &val) {
+                out << site << "." << bel << "." << attr << "." << val << std::endl;
+            };
+            auto set_i = [&](const char *bel, const char *attr, int val) {
+                out << site << "." << bel << "." << attr << "." << val << std::endl;
+            };
+            const int areg = pint(ci, "AREG", 1), breg = pint(ci, "BREG", 1), mreg = pint(ci, "MREG", 1);
+            const std::string amult = pstr(ci, "AMULTSEL", "A"), bmult = pstr(ci, "BMULTSEL", "B"),
+                              use_mult = pstr(ci, "USE_MULT", "MULTIPLY");
+            // DSP_ALU
+            set_i("DSP_ALU", "ALUMODEREG", pint(ci, "ALUMODEREG", 1));
+            set_i("DSP_ALU", "CARRYINREG", pint(ci, "CARRYINREG", 1));
+            set_i("DSP_ALU", "CARRYINSELREG", pint(ci, "CARRYINSELREG", 1));
+            set_i("DSP_ALU", "MREG", mreg);
+            set_i("DSP_ALU", "OPMODEREG", pint(ci, "OPMODEREG", 1));
+            emit_vec48(site + ".DSP_ALU", ci, "RND", 0);
+            set_s("DSP_ALU", "USE_SIMD", pstr(ci, "USE_SIMD", "ONE48"));
+            set_s("DSP_ALU", "USE_WIDEXOR", pstr(ci, "USE_WIDEXOR", "FALSE"));
+            set_s("DSP_ALU", "XORSIMD", pstr(ci, "XORSIMD", "XOR24_48_96"));
+            // DSP_A_B_DATA
+            set_i("DSP_A_B_DATA", "ACASCREG", pint(ci, "ACASCREG", areg));
+            set_i("DSP_A_B_DATA", "AREG", areg);
+            set_s("DSP_A_B_DATA", "A_INPUT", pstr(ci, "A_INPUT", "DIRECT"));
+            set_i("DSP_A_B_DATA", "BCASCREG", pint(ci, "BCASCREG", breg));
+            set_i("DSP_A_B_DATA", "BREG", breg);
+            set_s("DSP_A_B_DATA", "B_INPUT", pstr(ci, "B_INPUT", "DIRECT"));
+            // DSP_C_DATA
+            set_i("DSP_C_DATA", "CREG", pint(ci, "CREG", 1));
+            // DSP_MULTIPLIER
+            set_s("DSP_MULTIPLIER", "AMULTSEL", amult);
+            set_s("DSP_MULTIPLIER", "BMULTSEL", bmult);
+            set_s("DSP_MULTIPLIER", "USE_MULT", use_mult);
+            // DSP_M_DATA
+            set_i("DSP_M_DATA", "MREG", mreg);
+            // DSP_OUTPUT
+            set_s("DSP_OUTPUT", "AUTORESET_PATDET", pstr(ci, "AUTORESET_PATDET", "NO_RESET"));
+            set_s("DSP_OUTPUT", "AUTORESET_PRIORITY", pstr(ci, "AUTORESET_PRIORITY", "RESET"));
+            emit_vec48(site + ".DSP_OUTPUT", ci, "MASK", 0x3fffffffffffULL);
+            emit_vec48(site + ".DSP_OUTPUT", ci, "PATTERN", 0);
+            set_i("DSP_OUTPUT", "PREG", pint(ci, "PREG", 1));
+            set_s("DSP_OUTPUT", "SEL_MASK", pstr(ci, "SEL_MASK", "MASK"));
+            set_s("DSP_OUTPUT", "SEL_PATTERN", pstr(ci, "SEL_PATTERN", "PATTERN"));
+            set_s("DSP_OUTPUT", "USE_PATTERN_DETECT", pstr(ci, "USE_PATTERN_DETECT", "NO_PATDET"));
+            // DSP_PREADD_DATA
+            set_i("DSP_PREADD_DATA", "ADREG", pint(ci, "ADREG", 1));
+            set_s("DSP_PREADD_DATA", "AMULTSEL", amult);
+            set_s("DSP_PREADD_DATA", "BMULTSEL", bmult);
+            set_i("DSP_PREADD_DATA", "DREG", pint(ci, "DREG", 1));
+            set_i("DSP_PREADD_DATA", "INMODEREG", pint(ci, "INMODEREG", 1));
+            set_s("DSP_PREADD_DATA", "PREADDINSEL", pstr(ci, "PREADDINSEL", "A"));
+            set_s("DSP_PREADD_DATA", "USE_MULT", use_mult);
+            // 30 input inverters
+            auto emit_inv_bits = [&](const char *param, const char *prefix, int width) {
+                int64_t mask = pint(ci, param, 0);
+                for (int k = 0; k < width; k++) {
+                    std::string bel = width == 1 ? (std::string(prefix) + "INV")
+                                                 : (std::string(prefix) + std::to_string(k) + "INV");
+                    set_s(bel.c_str(), "INVERT", ((mask >> k) & 1) ? "TRUE" : "FALSE");
+                }
+            };
+            emit_inv_bits("IS_ALUMODE_INVERTED", "ALUMODE", 4);
+            emit_inv_bits("IS_CARRYIN_INVERTED", "CARRYIN", 1);
+            emit_inv_bits("IS_CLK_INVERTED", "CLK", 1);
+            emit_inv_bits("IS_INMODE_INVERTED", "INMODE", 5);
+            emit_inv_bits("IS_OPMODE_INVERTED", "OPMODE", 9);
+            for (const char *rst : {"RSTA", "RSTALLCARRYIN", "RSTALUMODE", "RSTB", "RSTC", "RSTCTRL", "RSTD",
+                                    "RSTINMODE", "RSTM", "RSTP"})
+                emit_inv_bits((std::string("IS_") + rst + "_INVERTED").c_str(), rst, 1);
+        }
+    }
+
     // Each output buffer of an UltraScale+ bank, as Vivado sets an OBUF's
     // OUTBUF (sites.txt): its port's standard, drive and slew, an output's
     // IO_TYPE, and IOB_TYPE MASTER on either site of a pair.
@@ -6001,13 +6214,36 @@ struct FasmBackend
         return driver == id_PSEUDO_VCC || driver == id_PSEUDO_GND || driver == id_VCC || driver == id_GND;
     }
 
+    // Each CARRY8's bottom/top carry-in mux and per-slot 5LUT DI selects.
+    void write_usplus_carries()
+    {
+        static const char letters[8] = {'a', 'b', 'c', 'd', 'e', 'f', 'g', 'h'};
+        for (auto &cell : ctx->cells) {
+            CellInfo *ci = cell.second.get();
+            if (ci->type != id_CARRY8 || ci->bel == BelId())
+                continue;
+            const std::string cyinit =
+                    str_or_default(ci->attrs, ctx->id("X_CYINIT_BOT"),
+                                   ci->getPort(id_CIN) != nullptr ? "CIN" : (ci->getPort(id_AX) != nullptr ? "AX" : "GND"));
+            write_usplus_setting(ci->bel, "CYINIT_BOT", cyinit);
+            write_usplus_setting(ci->bel, "CYINIT_TOP", "CIN");
+            for (int k = 0; k < 8; k++) {
+                bool d5 = ci->getPort(ctx->idf("DI%d", k)) != nullptr;
+                write_usplus_setting(ci->bel, std::string("d5") + letters[k] + "_USED", d5 ? "TRUE" : "FALSE");
+            }
+        }
+    }
+
     void write_usplus_fasm()
     {
         out << "# nextpnr-himbaechel " << GIT_DESCRIBE_STR << "\n";
         out << "# chipdb " << ctx->chip_info->name.get() << " version " << ctx->chip_info->version << " generator "
             << ctx->chip_info->generator.get() << "\n";
         write_usplus_luts();
+        write_usplus_carries();
         write_usplus_brams();
+        write_usplus_urams();
+        write_usplus_dsps();
         write_usplus_registers();
         write_usplus_outputs();
         write_usplus_blocks();

@@ -71,22 +71,27 @@ bool XC7Packer::has_illegal_fanout(NetInfo *carry)
 
 void XilinxPacker::split_carry4s()
 {
-    std::vector<CellInfo *> carry4s;
+    std::vector<CellInfo *> carries;
     for (auto &cell : ctx->cells) {
         CellInfo *ci = cell.second.get();
-        if (ci->type != id_CARRY4)
+        if (ci->type != id_CARRY4 && ci->type != id_CARRY8)
             continue;
-        carry4s.push_back(ci);
+        carries.push_back(ci);
     }
-    for (CellInfo *ci : carry4s) {
+    for (CellInfo *ci : carries) {
+        const bool is_c8 = ci->type == id_CARRY8;
+        const int width = is_c8 ? 8 : 4;
         NetInfo *cin = ci->getPort(id_CI);
-        if (cin == nullptr || cin->name == ctx->id("$PACKER_GND_NET")) {
+        if (!is_c8 && (cin == nullptr || cin->name == ctx->id("$PACKER_GND_NET"))) {
             cin = ci->getPort(id_CYINIT);
         }
         ci->disconnectPort(id_CI);
-        ci->disconnectPort(id_CYINIT);
+        if (!is_c8)
+            ci->disconnectPort(id_CYINIT);
+        else
+            ci->disconnectPort(ctx->id("CI_TOP"));
 
-        for (int i = 0; i < 4; i++) {
+        for (int i = 0; i < width; i++) {
             CellInfo *xorcy = create_cell(id_XORCY, ctx->idf("%s$split$xorcy%d", ci->name.c_str(ctx), i));
             CellInfo *muxcy = create_cell(id_MUXCY, ctx->idf("%s$split$muxcy%d", ci->name.c_str(ctx), i));
             muxcy->connectPort(id_CI, cin);
@@ -215,43 +220,67 @@ void XC7Packer::pack_carries()
     pool<IdString> folded_nets;
     int moved = 0, duplicated = 0;
 
+    const bool is_usplus = boost::starts_with(ctx->args.device, "xcku");
+    const int carry_width = is_usplus ? 8 : 4;
+    const IdString carry_type = is_usplus ? id_CARRY8 : id_CARRY4;
+    const int carry_bel = is_usplus ? BEL_CARRY8 : BEL_CARRY4;
+
     for (auto &grp : groups) {
         std::vector<CellInfo *> carry4s;
         for (int i = 0; i < int(grp.muxcys.size()); i++) {
-            int z = i % 4;
+            int z = i % carry_width;
+            int step_y = is_usplus ? -(i / 8) : -(i / 4 + i / (4 * 25));
             CellInfo *muxcy = grp.muxcys.at(i), *xorcy = grp.xorcys.at(i);
             if (z == 0)
-                carry4s.push_back(create_cell(id_CARRY4, ctx->idf("%s$PACKED_CARRY4$", muxcy->name.c_str(ctx))));
+                carry4s.push_back(create_cell(carry_type, ctx->idf("%s$PACKED_%s$", muxcy->name.c_str(ctx),
+                                                                   is_usplus ? "CARRY8" : "CARRY4")));
             CellInfo *c4 = carry4s.back();
             CellInfo *root = carry4s.front();
             if (i == 0) {
-                // Constrain initial CARRY4, forcing it to the CARRY4 of a logic tile
+                // Constrain initial CARRY, forcing it to the carry BEL of a logic tile
                 c4->cluster = c4->name;
                 c4->constr_abs_z = true;
-                c4->constr_z = BEL_CARRY4;
+                c4->constr_z = carry_bel;
             } else if (z == 0) {
-                // Constrain relative to the root carry4
+                // Constrain relative to the root carry
                 c4->cluster = root->name;
                 root->constr_children.push_back(c4);
                 c4->constr_x = 0;
-                // Looks no CARRY4 on the tile of which grid_y is a multiple of 26. Skip them
-                c4->constr_y = -(i / 4 + i / (4 * 25));
+                c4->constr_y = step_y;
                 c4->constr_abs_z = true;
-                c4->constr_z = BEL_CARRY4;
+                c4->constr_z = carry_bel;
             }
-            // Fold CI->CO connections into the CARRY4, except for those external ones every 8 units
+            // Fold CI->CO connections into the CARRY, except for those external ones every width units
             if (z == 0 && i == 0) {
-                muxcy->movePortTo(id_CI, c4, id_CYINIT);
+                if (is_usplus) {
+                    NetInfo *ci_net = muxcy->getPort(id_CI);
+                    if (ci_net == nullptr || ci_net->name == ctx->id("$PACKER_GND_NET")) {
+                        muxcy->disconnectPort(id_CI);
+                        c4->attrs[ctx->id("X_CYINIT_BOT")] = std::string("GND");
+                    } else if (ci_net->name == ctx->id("$PACKER_VCC_NET")) {
+                        muxcy->disconnectPort(id_CI);
+                        c4->attrs[ctx->id("X_CYINIT_BOT")] = std::string("VCC");
+                    } else {
+                        if (!c4->ports.count(id_AX))
+                            c4->addInput(id_AX);
+                        muxcy->movePortTo(id_CI, c4, id_AX);
+                        c4->attrs[ctx->id("X_CYINIT_BOT")] = std::string("AX");
+                    }
+                } else {
+                    muxcy->movePortTo(id_CI, c4, id_CYINIT);
+                }
             } else if (z == 0 && i > 0) {
                 muxcy->movePortTo(id_CI, c4, id_CI);
+                if (is_usplus)
+                    c4->attrs[ctx->id("X_CYINIT_BOT")] = std::string("CIN");
             } else {
                 NetInfo *muxcy_ci = muxcy->getPort(id_CI);
                 if (muxcy_ci)
                     folded_nets.insert(muxcy_ci->name);
                 muxcy->disconnectPort(id_CI);
             }
-            if (z == 3) {
-                muxcy->movePortTo(id_O, c4, ctx->id("CO[3]"));
+            if (z == carry_width - 1) {
+                muxcy->movePortTo(id_O, c4, ctx->idf("CO[%d]", carry_width - 1));
             } else {
                 NetInfo *muxcy_o = muxcy->getPort(id_O);
                 if (muxcy_o)
@@ -388,12 +417,12 @@ void XC7Packer::pack_carries()
                 auto di_feed = feed_through_lut(c4_di, {pr});
                 di_lut = di_feed;
             }
-            // Constrain LUTs relative to root CARRY4
+            // Constrain LUTs relative to root CARRY
             if (s_lut) {
                 root->constr_children.push_back(s_lut);
                 s_lut->cluster = root->name;
                 s_lut->constr_x = 0;
-                s_lut->constr_y = -(i / 4 + i / (4 * 25));
+                s_lut->constr_y = step_y;
                 s_lut->constr_abs_z = true;
                 s_lut->constr_z = (z << 4 | BEL_6LUT);
             }
@@ -401,7 +430,7 @@ void XC7Packer::pack_carries()
                 root->constr_children.push_back(di_lut);
                 di_lut->cluster = root->name;
                 di_lut->constr_x = 0;
-                di_lut->constr_y = -(i / 4 + i / (4 * 25));
+                di_lut->constr_y = step_y;
                 di_lut->constr_abs_z = true;
                 di_lut->constr_z = (z << 4 | BEL_5LUT);
             }
@@ -453,10 +482,12 @@ void XC7Packer::pack_carries()
     dict<IdString, XFormRule> c4_rules;
     c4_rules[id_CARRY4].new_type = id_CARRY4;
     c4_rules[id_CARRY4].port_xform[id_CI] = id_CIN;
+    c4_rules[id_CARRY8].new_type = id_CARRY8;
+    c4_rules[id_CARRY8].port_xform[id_CI] = id_CIN;
 
     for (auto &cell : ctx->cells) {
         CellInfo *ci = cell.second.get();
-        if (ci->type != id_CARRY4)
+        if (ci->type != id_CARRY4 && ci->type != id_CARRY8)
             continue;
         xform_cell(c4_rules, ci);
     }

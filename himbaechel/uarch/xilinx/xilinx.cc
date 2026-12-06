@@ -382,6 +382,10 @@ void XilinxImpl::update_logic_bel(BelId bel, CellInfo *cell)
         for (int i = ((z >> 4) / 4) * 4; i < (((z >> 4) / 4) + 1) * 4; i++)
             ts.eights[i].dirty = true;
         break;
+    case BEL_CARRY8:
+        for (int i = 0; i < 8; i++)
+            ts.eights[i].dirty = true;
+        break;
     }
 }
 
@@ -1338,13 +1342,16 @@ void XilinxImpl::configurePlacerStatic(PlacerStaticCfg &cfg)
         comb.name = ctx->id("COMB");
         comb.bel_area[id_SLICE_LUTX] = StaticRect(1.0f, 0.0625f);
         comb.bel_area[id_CARRY4] = StaticRect(0.0f, 0.0f);
+        comb.bel_area[id_CARRY8] = StaticRect(0.0f, 0.0f);
         comb.bel_area[id_SELMUX2_1] = StaticRect(0.0f, 0.0f);
 
         comb.cell_area[id_SLICE_LUTX] = StaticRect(1.0f, 0.125f);
         comb.cell_area[id_CARRY4] = StaticRect(1.0f, 0.5f);
+        comb.cell_area[id_CARRY8] = StaticRect(1.0f, 1.0f);
         comb.cell_area[id_SELMUX2_1] = StaticRect(1.0f, 0.125f);
 
         comb.zero_area_cells.insert(id_CARRY4);
+        comb.zero_area_cells.insert(id_CARRY8);
         comb.zero_area_cells.insert(id_SELMUX2_1);
 
         comb.spacer_rect = StaticRect(1.0f, 0.125f);
@@ -1368,6 +1375,8 @@ void XilinxImpl::configurePlacerStatic(PlacerStaticCfg &cfg)
         comb.bel_area[id_RAMB18E1_RAMB18E1] = StaticRect(1.0f, 3.0f);
         comb.cell_area[id_RAMB36E1_RAMB36E1] = StaticRect(1.0f, 6.0f);
         comb.bel_area[id_RAMB36E1_RAMB36E1] = StaticRect(0.0f, 0.0f);
+        comb.cell_area[ctx->id("BEL_URAM288")] = StaticRect(1.0f, 3.0f);
+        comb.bel_area[ctx->id("BEL_URAM288")] = StaticRect(1.0f, 3.0f);
         comb.spacer_rect = StaticRect(1.0f, 3.0f);
     }
     {
@@ -1376,6 +1385,15 @@ void XilinxImpl::configurePlacerStatic(PlacerStaticCfg &cfg)
         comb.name = ctx->id("DSP");
         comb.cell_area[id_DSP48E1_DSP48E1] = StaticRect(1.0f, 3.0f);
         comb.bel_area[id_DSP48E1_DSP48E1] = StaticRect(1.0f, 3.0f);
+        comb.cell_area[ctx->id("DSP_ALU")] = StaticRect(1.0f, 3.0f);
+        comb.bel_area[ctx->id("DSP_ALU")] = StaticRect(1.0f, 3.0f);
+        for (const char *sub : {"DSP_A_B_DATA", "DSP_C_DATA", "DSP_PREADD_DATA", "DSP_PREADD", "DSP_MULTIPLIER",
+                                "DSP_M_DATA", "DSP_OUTPUT"}) {
+            IdString id = ctx->id(sub);
+            comb.cell_area[id] = StaticRect(0.0f, 0.0f);
+            comb.bel_area[id] = StaticRect(0.0f, 0.0f);
+            comb.zero_area_cells.insert(id);
+        }
         comb.spacer_rect = StaticRect(1.0f, 3.0f);
     }
     cfg.get_cell_area_override = [this](Context *ctx, const CellInfo *ci) -> std::optional<StaticRect> {
@@ -1383,7 +1401,7 @@ void XilinxImpl::configurePlacerStatic(PlacerStaticCfg &cfg)
             return {};
         auto tags = get_tags(ci);
         if (tags->lut.is_memory ||
-            (ci->cluster != ClusterId() && ctx->getClusterRootCell(ci->cluster)->type == id_CARRY4)) {
+            (ci->cluster != ClusterId() && ctx->getClusterRootCell(ci->cluster)->type.in(id_CARRY4, id_CARRY8))) {
             // macro LUTs use either a half or whole LUT, always
             return {(tags->lut.input_count == 6) ? StaticRect(1.0f, 0.125f) : StaticRect(1.0f, 0.0625f)};
         } else {
@@ -2052,7 +2070,7 @@ void XilinxImpl::assign_cell_tags()
             ct.lut.only_drives_carry = false;
             if (ci->cluster != ClusterId() && ct.lut.output_count > 0 && ct.lut.output_sigs[0] != nullptr &&
                 ct.lut.output_sigs[0]->users.entries() == 1 &&
-                (*ct.lut.output_sigs[0]->users.begin()).cell->type == id_CARRY4)
+                (*ct.lut.output_sigs[0]->users.begin()).cell->type.in(id_CARRY4, id_CARRY8))
                 ct.lut.only_drives_carry = true;
 
             const IdString addr_msb_sigs[] = {id_WA7, id_WA8, id_WA9};
@@ -2086,6 +2104,13 @@ void XilinxImpl::assign_cell_tags()
                 ct.carry.x_sigs[i] = nullptr;
             }
             ct.carry.x_sigs[0] = ci->getPort(id_CYINIT);
+        } else if (ci->type == id_CARRY8) {
+            for (int i = 0; i < 8; i++) {
+                ct.carry.out_sigs[i] = ci->getPort(ctx->idf("O%d", i));
+                ct.carry.cout_sigs[i] = ci->getPort(ctx->idf("CO%d", i));
+                ct.carry.x_sigs[i] = nullptr;
+            }
+            ct.carry.x_sigs[0] = ci->getPort(id_AX);
         } else if (ci->type.in(id_RAMB18E1_RAMB18E1, id_RAMB36E1_RAMB36E1, id_RAMB18E2_RAMB18E2,
                                id_RAMB36E2_RAMB36E2)) {
             // Simple dual port is the full width on one port: 36 bits on an 18K, 72 on a 36K. The

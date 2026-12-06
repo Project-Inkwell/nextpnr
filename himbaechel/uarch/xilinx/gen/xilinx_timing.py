@@ -41,11 +41,21 @@ CELLS = {
     "X_LUT_AS_SRL": ([LUT, SRL], True),
     "SLICE_FFX": ([("FDRE", "SLICEL/AFF")], True),
     "CARRY4": ([("CARRY4", "SLICEL/CARRY4")], True),
+    "CARRY8": ([("CARRY8", "SLICEL/CARRY8")], True),
     "SELMUX2_1": ([("MUXF7", "SLICEL/F7AMUX")], True),
     # The hard blocks, where the directory times them: their clock-to-outs and
     # checks at the fabric's pins.
     "GTYE4_CHANNEL_GTYE4_CHANNEL": ([("GTYE4_CHANNEL", "GTYE4_CHANNEL/GTYE4_CHANNEL")], True),
     "PCIE40E4_PCIE40E4": ([("PCIE40E4", "PCIE40E4/PCIE40E4")], True),
+    "BEL_URAM288": ([("URAM288", "URAM288/URAM_288K_INST")], True),
+    "DSP_ALU": ([("DSP_ALU", "DSP48E2/DSP_ALU")], True),
+    "DSP_A_B_DATA": ([("DSP_A_B_DATA", "DSP48E2/DSP_A_B_DATA")], True),
+    "DSP_C_DATA": ([("DSP_C_DATA", "DSP48E2/DSP_C_DATA")], True),
+    "DSP_MULTIPLIER": ([("DSP_MULTIPLIER", "DSP48E2/DSP_MULTIPLIER")], True),
+    "DSP_M_DATA": ([("DSP_M_DATA", "DSP48E2/DSP_M_DATA")], True),
+    "DSP_OUTPUT": ([("DSP_OUTPUT", "DSP48E2/DSP_OUTPUT")], True),
+    "DSP_PREADD": ([("DSP_PREADD", "DSP48E2/DSP_PREADD")], True),
+    "DSP_PREADD_DATA": ([("DSP_PREADD_DATA", "DSP48E2/DSP_PREADD_DATA")], True),
 }
 # Block RAM, a variant per write and read mode (true or simple dual port)
 # and per port's WRITE_MODE; the directory times the write modes alike.

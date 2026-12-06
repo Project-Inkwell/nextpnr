@@ -109,11 +109,13 @@ bool XilinxImpl::xc7_logic_tile_valid(IdString tile_type, const LogicTileStatus 
     // AFFMUX_OUT".  Reject any position with more than one OUTMUX claimant
     // so the legaliser keeps searching instead.
     //  (Port of nextpnr-xilinx arch_place.cc.)
+    CellInfo *cy8 = lts.cells[BEL_CARRY8];
     for (int h = 0; h < 2; h++) {
-        CellInfo *cy = lts.cells[(h << 6) | BEL_CARRY4];
+        CellInfo *cy = cy8 ? cy8 : lts.cells[(h << 6) | BEL_CARRY4];
         auto cy_tags = get_tags(cy);
         for (int k = 0; k < 4; k++) {
             int eighth = h * 4 + k;
+            int cy_idx = cy8 ? eighth : k;
             CellInfo *l6c = lts.cells[(eighth << 4) | BEL_6LUT];
             CellInfo *l5c = lts.cells[(eighth << 4) | BEL_5LUT];
             CellInfo *ff1c = lts.cells[(eighth << 4) | BEL_FF];
@@ -148,15 +150,15 @@ bool XilinxImpl::xc7_logic_tile_valid(IdString tile_type, const LogicTileStatus 
             bool has_carry = cy != nullptr && cy_tags != nullptr;
             if (has_carry) {
                 // carry sum O_k beyond the in-position FF
-                if (has_external_user(cy_tags->carry.out_sigs[k]))
+                if (has_external_user(cy_tags->carry.out_sigs[cy_idx]))
                     claims++;
                 // carry CO_k beyond the chain continuation
-                NetInfo *co = cy_tags->carry.cout_sigs[k];
+                NetInfo *co = cy_tags->carry.cout_sigs[cy_idx];
                 if (co != nullptr) { // an unused CO claims nothing
                     for (auto &usr : co->users) {
-                        // the chain continuation (k==3) uses the dedicated COUT
+                        // the chain continuation (k==3 or 7) uses the dedicated COUT
                         const bool is_chain_continuation =
-                                usr.cell != nullptr && usr.cell->type == id_CARRY4 && usr.port == id_CIN;
+                                usr.cell != nullptr && usr.cell->type.in(id_CARRY4, id_CARRY8) && usr.port == id_CIN;
                         if (is_chain_continuation)
                             continue;
                         if (is_local_sink(usr, co))
@@ -312,12 +314,14 @@ bool XilinxImpl::xc7_logic_tile_valid(IdString tile_type, const LogicTileStatus 
             if (i == 1 || i == 5)
                 out_fmux_cell = lts.cells[(i - 1) << 4 | BEL_F8MUX];
 
-            auto carry4 = get_tags(lts.cells[((i / 4) << 6) | BEL_CARRY4]);
+            CellInfo *carry_cell = lts.cells[BEL_CARRY8] ? lts.cells[BEL_CARRY8] : lts.cells[((i / 4) << 6) | BEL_CARRY4];
+            int carry_idx = lts.cells[BEL_CARRY8] ? i : (i % 4);
+            auto carry4 = get_tags(carry_cell);
 
-            if (carry4 != nullptr && carry4->carry.x_sigs[i % 4] != nullptr) {
+            if (carry4 != nullptr && carry4->carry.x_sigs[carry_idx] != nullptr) {
                 if (x_net == nullptr)
-                    x_net = carry4->carry.x_sigs[i % 4];
-                else if (x_net != carry4->carry.x_sigs[i % 4]) {
+                    x_net = carry4->carry.x_sigs[carry_idx];
+                else if (x_net != carry4->carry.x_sigs[carry_idx]) {
                     DBG();
                     return false;
                 }
@@ -329,16 +333,15 @@ bool XilinxImpl::xc7_logic_tile_valid(IdString tile_type, const LogicTileStatus 
             bool ff1_uses_x = false;
             if (ff1 != nullptr && ff1->ff.d != nullptr && ff1->ff.d->driver.cell != nullptr) {
                 auto &drv = ff1->ff.d->driver;
-                CellInfo *carry4_cell = lts.cells[((i / 4) << 6) | BEL_CARRY4];
                 // Direct feed shapes reach the main FF without the X pin:
-                // LUT O6/O5, F7/F8 mux out, or THIS position's CARRY4 O/CO via
+                // LUT O6/O5, F7/F8 mux out, or THIS position's CARRY O/CO via
                 // the XOR/CY xFFMUX paths.  The position check matters: an FF
                 // fed by another position's carry output must NOT pass as
                 // "direct" here, because position A's FFMUX cannot see O3.
-                bool driven_by_this_slice_carry = carry4 && drv.cell == carry4_cell;
+                bool driven_by_this_slice_carry = carry4 && drv.cell == carry_cell;
                 bool driven_by_own_position_carry =
                         driven_by_this_slice_carry &&
-                        (carry4->carry.out_sigs[i % 4] == ff1->ff.d || carry4->carry.cout_sigs[i % 4] == ff1->ff.d);
+                        (carry4->carry.out_sigs[carry_idx] == ff1->ff.d || carry4->carry.cout_sigs[carry_idx] == ff1->ff.d);
                 bool ff1_fed_directly = (drv.cell == lts.cells[(i << 4) | BEL_6LUT] && drv.port != id_MC31) ||
                                         drv.cell == lts.cells[(i << 4) | BEL_5LUT] || drv.cell == out_fmux_cell ||
                                         driven_by_own_position_carry;
@@ -373,9 +376,8 @@ bool XilinxImpl::xc7_logic_tile_valid(IdString tile_type, const LogicTileStatus 
             auto ff2 = get_tags(lts.cells[i << 4 | BEL_FF2]);
             if (ff2 != nullptr && ff2->ff.d != nullptr && ff2->ff.d->driver.cell != nullptr) {
                 auto &drv = ff2->ff.d->driver;
-                CellInfo *carry4_cell = lts.cells[((i / 4) << 6) | BEL_CARRY4];
                 // The 5FF's only X-free feed is its own position's O5
-                bool driven_by_this_slice_carry = carry4 && drv.cell == carry4_cell;
+                bool driven_by_this_slice_carry = carry4 && drv.cell == carry_cell;
                 if (drv.cell == lts.cells[(i << 4) | BEL_5LUT]) {
                     // Direct, OK
                 } else {
@@ -780,9 +782,37 @@ bool XilinxImpl::bufce_can_reach_leaf(BelId bel) const
     auto it = bufce_reaches_leaf.find(bel);
     if (it != bufce_reaches_leaf.end())
         return it->second;
+    WireId in_pin = ctx->getBelPinWire(bel, id_I);
+    bool input_reachable = false;
+    if (in_pin != WireId()) {
+        // Verify at least one expressible uphill pip feeds this BUFGCE's input
+        // (some CMT_L BUFGCE sites lack encoded fabric-input mux bits).
+        std::queue<WireId> iq;
+        pool<WireId> ivis;
+        iq.push(in_pin);
+        ivis.insert(in_pin);
+        while (!iq.empty() && ivis.size() < 64 && !input_reachable) {
+            WireId curr = iq.front();
+            iq.pop();
+            for (auto pip : ctx->getPipsUphill(curr)) {
+                if (is_pip_unavail(pip))
+                    continue;
+                WireId src = ctx->getPipSrcWire(pip);
+                if (ctx->getWireType(src).in(id_NODE_PINFEED, id_NODE_PINBOUNCE, id_NODE_LOCAL, id_NODE_SINGLE,
+                                             id_NODE_DOUBLE, id_NODE_HQUAD, id_NODE_VQUAD, id_NODE_HLONG, id_NODE_VLONG)) {
+                    input_reachable = true;
+                    break;
+                }
+                if (!ivis.count(src)) {
+                    ivis.insert(src);
+                    iq.push(src);
+                }
+            }
+        }
+    }
     WireId start = ctx->getBelPinWire(bel, id_O);
     bool found = false;
-    if (start != WireId()) {
+    if (input_reachable && start != WireId()) {
         std::queue<WireId> q;
         pool<WireId> visited;
         q.push(start);
@@ -857,10 +887,83 @@ BelId XilinxImpl::bram_cascade_next(BelId bel) const
     return BelId();
 }
 
+BelId XilinxImpl::carry8_next(BelId bel) const
+{
+    std::vector<WireId> frontier{ctx->getBelPinWire(bel, id_CO7)}, next;
+    for (int hop = 0; hop < 4; hop++) {
+        next.clear();
+        for (WireId wire : frontier) {
+            if (wire == WireId())
+                continue;
+            for (PipId pip : ctx->getPipsDownhill(wire))
+                next.push_back(ctx->getPipDstWire(pip));
+        }
+        for (WireId wire : next) {
+            for (auto bp : ctx->getWireBelPins(wire)) {
+                if (bp.pin == id_CIN && bp.bel != bel && ctx->getBelType(bp.bel) == id_CARRY8)
+                    return bp.bel;
+            }
+        }
+        frontier.swap(next);
+    }
+    return BelId();
+}
+
 bool XilinxImpl::getClusterPlacement(ClusterId cluster, BelId root_bel,
                                      std::vector<std::pair<CellInfo *, BelId>> &placement) const
 {
     CellInfo *root = getClusterRootCell(cluster);
+    if (root->type == id_CARRY8) {
+        if (!ctx->isValidBelForCellType(root->type, root_bel))
+            return false;
+        int max_step = 0;
+        for (CellInfo *child : root->constr_children)
+            max_step = std::max(max_step, -child->constr_y);
+        std::vector<BelId> chain(max_step + 1);
+        chain[0] = root_bel;
+        for (int s = 1; s <= max_step; s++) {
+            chain[s] = carry8_next(chain[s - 1]);
+            if (chain[s] == BelId())
+                return false;
+        }
+        placement.clear();
+        placement.emplace_back(root, root_bel);
+        for (CellInfo *child : root->constr_children) {
+            int step = -child->constr_y;
+            if (step < 0 || step > max_step)
+                return false;
+            Loc step_loc = ctx->getBelLocation(chain[step]);
+            Loc child_loc(step_loc.x + child->constr_x, step_loc.y,
+                          child->constr_abs_z ? child->constr_z : step_loc.z + child->constr_z);
+            BelId child_bel = ctx->getBelByLocation(child_loc);
+            if (child_bel == BelId() || !ctx->isValidBelForCellType(child->type, child_bel))
+                return false;
+            placement.emplace_back(child, child_bel);
+        }
+        return true;
+    }
+    if (root->type == ctx->id("DSP_ALU")) {
+        if (!ctx->isValidBelForCellType(root->type, root_bel))
+            return false;
+        const int root_site = BelSiteKey::unpack(chip_bel_info(ctx->chip_info, root_bel).site).site;
+        Loc root_loc = ctx->getBelLocation(root_bel);
+        placement.clear();
+        placement.emplace_back(root, root_bel);
+        for (CellInfo *child : root->constr_children) {
+            BelId found;
+            for (BelId b : ctx->getBelsByTile(root_loc.x, root_loc.y)) {
+                if (ctx->getBelType(b) == child->type &&
+                    BelSiteKey::unpack(chip_bel_info(ctx->chip_info, b).site).site == root_site) {
+                    found = b;
+                    break;
+                }
+            }
+            if (found == BelId())
+                return false;
+            placement.emplace_back(child, found);
+        }
+        return true;
+    }
     const bool is_a_bram_cascade = root->type == id_RAMB36E1_RAMB36E1;
     if (!is_a_bram_cascade)
         return HimbaechelAPI::getClusterPlacement(cluster, root_bel, placement);
@@ -880,13 +983,37 @@ bool XilinxImpl::getClusterPlacement(ClusterId cluster, BelId root_bel,
     return true;
 }
 
-// constr_y of a cascade block is only an estimate (5 rows per link; 6 across
-// a clock-region or BRKH row).  Once the root is placed, the offset is the
-// real one along the chipdb wires -- placer1 checks a child against this
-// offset, and with the estimate it rejected a legal pair 6 rows apart.
+// constr_y of a cascade or CARRY8 block is only an estimate (rows skip
+// clock-region / RCLK / RBRK / BRKH rows).  Once the root is placed, the
+// offset is the real one along the chipdb wires.
 Loc XilinxImpl::getClusterOffset(const CellInfo *cell) const
 {
     CellInfo *root = getClusterRootCell(cell->cluster);
+    if (root->type == id_CARRY8 && root != cell && root->bel != BelId()) {
+        Loc root_loc = ctx->getBelLocation(root->bel);
+        int step = -cell->constr_y;
+        BelId bel = root->bel;
+        for (int s = 0; s < step && bel != BelId(); s++)
+            bel = carry8_next(bel);
+        if (bel != BelId()) {
+            Loc loc = ctx->getBelLocation(bel);
+            return Loc(loc.x - root_loc.x + cell->constr_x, loc.y - root_loc.y,
+                       cell->constr_abs_z ? cell->constr_z - root_loc.z : cell->constr_z);
+        }
+        return HimbaechelAPI::getClusterOffset(cell);
+    }
+    if (root->type == ctx->id("DSP_ALU") && root != cell && root->bel != BelId()) {
+        const int root_site = BelSiteKey::unpack(chip_bel_info(ctx->chip_info, root->bel).site).site;
+        Loc root_loc = ctx->getBelLocation(root->bel);
+        for (BelId b : ctx->getBelsByTile(root_loc.x, root_loc.y)) {
+            if (ctx->getBelType(b) == cell->type &&
+                BelSiteKey::unpack(chip_bel_info(ctx->chip_info, b).site).site == root_site) {
+                Loc loc = ctx->getBelLocation(b);
+                return Loc(loc.x - root_loc.x, loc.y - root_loc.y, loc.z - root_loc.z);
+            }
+        }
+        return HimbaechelAPI::getClusterOffset(cell);
+    }
     const bool in_a_bram_cascade = root->type == id_RAMB36E1_RAMB36E1 && root != cell;
     const bool root_is_placed = root->bel != BelId();
     const bool offset_follows_the_chipdb = in_a_bram_cascade && root_is_placed;

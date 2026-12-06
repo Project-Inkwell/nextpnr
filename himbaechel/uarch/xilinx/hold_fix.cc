@@ -505,7 +505,9 @@ void XilinxImpl::fixup_hold()
                         key = ctx->nameOfWire(chain.back());
                 }
             }
-            delay_t extra = (sum < 0 ? -sum : delay_t(0)) + detour_margin;
+            // EXPERIMENT (revert): a hold margin from NEXTPNR_HOLD_MARGIN_PS
+            const delay_t hold_margin = getenv("NEXTPNR_HOLD_MARGIN_PS") ? ctx->getDelayFromNS(atof(getenv("NEXTPNR_HOLD_MARGIN_PS")) / 1000.0) : 0;
+            delay_t extra = (sum < hold_margin ? hold_margin - sum : delay_t(0)) + detour_margin;
             auto existing = target_of_key.find(key);
             const bool the_wire_already_has_a_target = existing != target_of_key.end();
             if (the_wire_already_has_a_target) {

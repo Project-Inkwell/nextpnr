@@ -103,6 +103,181 @@ void XC7Packer::pack_dsps()
 {
     log_info("Packing DSPs..\n");
 
+    if (boost::starts_with(ctx->args.device, "xcku")) {
+        const IdString id_dsp48e2 = ctx->id("DSP48E2");
+        std::vector<CellInfo *> dsps;
+        for (auto &cell : ctx->cells)
+            if (cell.second->type == id_dsp48e2)
+                dsps.push_back(cell.second.get());
+        if (dsps.empty())
+            return;
+
+        auto is_const = [&](NetInfo *n) {
+            return n == nullptr || n->driver.cell == nullptr ||
+                   n->driver.cell->type.in(id_GND, id_VCC, id_PSEUDO_GND, id_PSEUDO_VCC);
+        };
+        auto wire_bus = [&](const std::string &base, CellInfo *src, const std::string &sp, CellInfo *dst,
+                            const std::string &dp, int count, CellInfo *dst2 = nullptr, const std::string &dp2 = "") {
+            for (int i = 0; i < count; i++) {
+                std::string sname = count == 1 ? sp : (sp + std::to_string(i));
+                std::string dname = count == 1 ? dp : (dp + std::to_string(i));
+                NetInfo *net = ctx->createNet(ctx->id(base + "$" + sname));
+                IdString sid = ctx->id(sname), did = ctx->id(dname);
+                src->addOutput(sid);
+                src->connectPort(sid, net);
+                dst->addInput(did);
+                dst->connectPort(did, net);
+                if (dst2 != nullptr) {
+                    IdString d2id = ctx->id(count == 1 ? dp2 : (dp2 + std::to_string(i)));
+                    dst2->addInput(d2id);
+                    dst2->connectPort(d2id, net);
+                }
+            }
+        };
+
+        for (CellInfo *ci : dsps) {
+            const std::string pfx = ci->name.str(ctx);
+            auto mk = [&](const char *sub) {
+                CellInfo *c = ctx->createCell(ctx->id(pfx + "$" + sub), ctx->id(sub));
+                return c;
+            };
+            CellInfo *alu = mk("DSP_ALU");
+            CellInfo *ab = mk("DSP_A_B_DATA");
+            CellInfo *cdata = mk("DSP_C_DATA");
+            CellInfo *pdata = mk("DSP_PREADD_DATA");
+            CellInfo *preadd = mk("DSP_PREADD");
+            CellInfo *mult = mk("DSP_MULTIPLIER");
+            CellInfo *mdata = mk("DSP_M_DATA");
+            CellInfo *out = mk("DSP_OUTPUT");
+
+            alu->params = ci->params;
+            if (ci->attrs.count(id_LOC))
+                alu->attrs[id_LOC] = ci->attrs.at(id_LOC);
+            alu->cluster = alu->name;
+            for (CellInfo *child : {ab, cdata, pdata, preadd, mult, mdata, out}) {
+                child->cluster = alu->name;
+                child->constr_x = 0;
+                child->constr_y = 0;
+                alu->constr_children.push_back(child);
+            }
+
+            const bool a_casc = str_or_default(ci->params, ctx->id("A_INPUT"), "DIRECT") == "CASCADE";
+            const bool b_casc = str_or_default(ci->params, ctx->id("B_INPUT"), "DIRECT") == "CASCADE";
+
+            auto route_port = [&](const std::string &orig, NetInfo *net, PortType dir) {
+                if (net == nullptr)
+                    return;
+                // Strip [k] into k
+                std::string flat;
+                flat.reserve(orig.size());
+                for (char ch : orig)
+                    if (ch != '[' && ch != ']')
+                        flat.push_back(ch);
+                auto attach = [&](CellInfo *c, const std::string &pin) {
+                    IdString pid = ctx->id(pin);
+                    if (!c->ports.count(pid)) {
+                        if (dir == PORT_OUT)
+                            c->addOutput(pid);
+                        else
+                            c->addInput(pid);
+                    }
+                    c->connectPort(pid, net);
+                };
+                if (flat == "CLK") {
+                    for (CellInfo *c : {alu, ab, cdata, pdata, mdata, out})
+                        attach(c, "CLK");
+                } else if (flat == "CEM") {
+                    attach(alu, "CEM");
+                    attach(mdata, "CEM");
+                } else if (boost::starts_with(flat, "ACIN")) {
+                    if (a_casc || !is_const(net))
+                        attach(ab, flat);
+                } else if (boost::starts_with(flat, "BCIN")) {
+                    if (b_casc || !is_const(net))
+                        attach(ab, flat);
+                } else if (boost::starts_with(flat, "PCIN") || flat == "CARRYCASCIN" || flat == "MULTSIGNIN") {
+                    if (!is_const(net))
+                        attach(alu, flat);
+                } else if (boost::starts_with(flat, "ACOUT") || boost::starts_with(flat, "BCOUT") ||
+                           flat == "CEA1" || flat == "CEA2" || flat == "CEB1" || flat == "CEB2" ||
+                           flat == "RSTA" || flat == "RSTB" ||
+                           (flat.size() >= 2 && (flat[0] == 'A' || flat[0] == 'B') && std::isdigit(flat[1]))) {
+                    attach(ab, flat);
+                } else if (flat == "CEC" || flat == "RSTC" ||
+                           (flat.size() >= 2 && flat[0] == 'C' && std::isdigit(flat[1]))) {
+                    attach(cdata, flat);
+                } else if (flat == "CEAD" || flat == "CED" || flat == "CEINMODE" || flat == "RSTD" ||
+                           flat == "RSTINMODE" || boost::starts_with(flat, "INMODE")) {
+                    attach(pdata, flat);
+                } else if (flat.size() >= 2 && flat[0] == 'D' && std::isdigit(flat[1])) {
+                    attach(pdata, "DIN" + flat.substr(1));
+                } else if (flat == "RSTM") {
+                    attach(mdata, flat);
+                } else if (boost::starts_with(flat, "ALUMODE") || boost::starts_with(flat, "OPMODE") ||
+                           boost::starts_with(flat, "CARRYINSEL") || flat == "CARRYIN" || flat == "CEALUMODE" ||
+                           flat == "CECARRYIN" || flat == "CECTRL" || flat == "RSTALLCARRYIN" ||
+                           flat == "RSTALUMODE" || flat == "RSTCTRL") {
+                    attach(alu, flat);
+                } else if (flat == "PATTERNDETECT") {
+                    attach(out, "PATTERN_DETECT");
+                } else if (flat == "PATTERNBDETECT") {
+                    attach(out, "PATTERN_B_DETECT");
+                } else if (flat == "CEP" || flat == "RSTP" || flat == "CARRYCASCOUT" || flat == "MULTSIGNOUT" ||
+                           flat == "OVERFLOW" || flat == "UNDERFLOW" || boost::starts_with(flat, "CARRYOUT") ||
+                           boost::starts_with(flat, "PCOUT") || boost::starts_with(flat, "XOROUT") ||
+                           (flat.size() >= 2 && flat[0] == 'P' && std::isdigit(flat[1]))) {
+                    attach(out, flat);
+                }
+            };
+
+            std::vector<std::tuple<std::string, NetInfo *, PortType>> ports;
+            for (auto &p : ci->ports)
+                ports.emplace_back(p.first.str(ctx), p.second.net, p.second.type);
+            for (auto &p : ports)
+                ci->disconnectPort(ctx->id(std::get<0>(p)));
+            for (auto &p : ports)
+                route_port(std::get<0>(p), std::get<1>(p), std::get<2>(p));
+
+            // Internal hardwired intra-site connections between DSP48E2 sub-BELs.
+            wire_bus(pfx, ab, "A_ALU", alu, "A_ALU", 30);
+            wire_bus(pfx, ab, "B_ALU", alu, "B_ALU", 18);
+            wire_bus(pfx, ab, "A1_DATA", pdata, "A1_DATA", 27);
+            wire_bus(pfx, ab, "A2_DATA", pdata, "A2_DATA", 27);
+            wire_bus(pfx, ab, "B1_DATA", pdata, "B1_DATA", 18);
+            wire_bus(pfx, ab, "B2_DATA", pdata, "B2_DATA", 18);
+            wire_bus(pfx, pdata, "A2A1", mult, "A2A1", 27);
+            wire_bus(pfx, pdata, "B2B1", mult, "B2B1", 18);
+            wire_bus(pfx, pdata, "AD_DATA", mult, "AD_DATA", 27);
+            wire_bus(pfx, pdata, "D_DATA", preadd, "D_DATA", 27);
+            wire_bus(pfx, pdata, "PREADD_AB", preadd, "PREADD_AB", 27);
+            wire_bus(pfx, pdata, "ADDSUB", preadd, "ADDSUB", 1);
+            wire_bus(pfx, pdata, "INMODE_2", preadd, "INMODE2", 1);
+            wire_bus(pfx, preadd, "AD", pdata, "AD", 27);
+            wire_bus(pfx, mult, "U", mdata, "U", 45);
+            wire_bus(pfx, mult, "V", mdata, "V", 45);
+            wire_bus(pfx, mult, "AMULT26", alu, "AMULT26", 1);
+            wire_bus(pfx, mult, "BMULT17", alu, "BMULT17", 1);
+            wire_bus(pfx, mdata, "U_DATA", alu, "U_DATA", 45);
+            wire_bus(pfx, mdata, "V_DATA", alu, "V_DATA", 45);
+            wire_bus(pfx, cdata, "C_DATA", alu, "C_DATA", 48, out, "C_DATA");
+            wire_bus(pfx, alu, "ALU_OUT", out, "ALU_OUT", 48);
+            wire_bus(pfx, alu, "COUT", out, "COUT", 4);
+            wire_bus(pfx, alu, "XOR_MX", out, "XOR_MX", 8);
+            wire_bus(pfx, alu, "ALUMODE10", out, "ALUMODE10", 1);
+            wire_bus(pfx, alu, "MULTSIGN_ALU", out, "MULTSIGN_ALU", 1);
+            if (int_or_default(alu->params, ctx->id("PREG"), 1) != 0) {
+                wire_bus(pfx, out, "P_FDBK", alu, "P_FDBK", 48);
+                wire_bus(pfx, out, "P_FDBK_47", alu, "P_FDBK_47", 1);
+                wire_bus(pfx, out, "CCOUT_FB", alu, "CCOUT", 1);
+            }
+
+            packed_cells.insert(ci->name);
+        }
+        flush_cells();
+        log_info("   Packed %zu DSP48E2 block(s) into sub-BEL clusters.\n", dsps.size());
+        return;
+    }
+
     dict<IdString, XFormRule> dsp_rules;
     dsp_rules[id_DSP48E1].new_type = id_DSP48E1_DSP48E1;
     generic_xform(dsp_rules, true);

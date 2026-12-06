@@ -1297,7 +1297,9 @@ std::vector<CriticalPath> TimingAnalyser::get_min_delay_violations()
 
                 auto hold_slack = arr.value.minDelay() - req.value.maxDelay() + clock_to_clock;
 
-                if (hold_slack <= 0) {
+                // EXPERIMENT (revert): a hold margin from NEXTPNR_HOLD_MARGIN_PS
+                static const delay_t hold_margin = getenv("NEXTPNR_HOLD_MARGIN_PS") ? ctx->getDelayFromNS(atof(getenv("NEXTPNR_HOLD_MARGIN_PS")) / 1000.0) : 0;
+                if (hold_slack <= hold_margin) {
                     auto report = build_critical_path_report(dom_pair_id, ep.first, false);
                     violations.emplace_back(report);
                 }

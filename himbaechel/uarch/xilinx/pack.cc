@@ -545,7 +545,7 @@ void XilinxPacker::pack_lutffs()
                 ci->constr_z = (BEL_FF - BEL_6LUT);
                 ++pairs;
             }
-        } else if (d->driver.cell->type == id_CARRY4) {
+        } else if (d->driver.cell->type.in(id_CARRY4, id_CARRY8)) {
             CellInfo *carry = d->driver.cell;
             if (carry->cluster != ClusterId() || !carry->constr_children.empty()) {
                 auto port = d->driver.port.str(ctx);
@@ -562,7 +562,8 @@ void XilinxPacker::pack_lutffs()
                 ci->constr_x = carry->constr_x;
                 ci->constr_y = carry->constr_y;
                 ci->constr_abs_z = carry->constr_abs_z;
-                ci->constr_z = carry->constr_z + ((BEL_FF | (z << 4)) - BEL_CARRY4);
+                const int carry_bel = carry->type == id_CARRY8 ? BEL_CARRY8 : BEL_CARRY4;
+                ci->constr_z = carry->constr_z + ((BEL_FF | (z << 4)) - carry_bel);
                 ++pairs;
             }
         }
@@ -1377,6 +1378,37 @@ void XC7Packer::pack_bram_usplus()
                 nets.push_back(ci->getPort(ctx->id(prefix + std::to_string(i) + "]")));
             for (int i = used; i < enables; i++)
                 set_port(ctx->id(prefix + std::to_string(i) + "]"), nets.at(i % used));
+        }
+    }
+    // UltraScale+ UltraRAM (URAM288 / URAM288_BASE) -> BEL_URAM288.
+    for (const char *uram_name : {"URAM288", "URAM288_BASE"}) {
+        IdString utype = ctx->id(uram_name);
+        bool used = false;
+        for (auto &cell : ctx->cells)
+            used |= cell.second->type == utype;
+        if (!used)
+            continue;
+        rules[utype].new_type = ctx->id("BEL_URAM288");
+        NetInfo *gnd = ctx->nets.at(ctx->id("$PACKER_GND_NET")).get();
+        NetInfo *vcc = ctx->nets.at(ctx->id("$PACKER_VCC_NET")).get();
+        for (auto &cell : ctx->cells) {
+            CellInfo *ci = cell.second.get();
+            if (ci->type != utype)
+                continue;
+            auto tie_if_unconn = [&](const char *pname, NetInfo *net) {
+                IdString pid = ctx->id(pname);
+                if (!ci->ports.count(pid))
+                    ci->addInput(pid);
+                if (ci->getPort(pid) == nullptr)
+                    ci->connectPort(pid, net);
+            };
+            for (const char *p : {"SLEEP", "DEEPSLEEP", "SHUTDOWN", "INJECT_SBITERR_A", "INJECT_DBITERR_A",
+                                  "INJECT_SBITERR_B", "INJECT_DBITERR_B", "RST_A", "RST_B", "EN_A", "EN_B",
+                                  "RDB_WR_A", "RDB_WR_B"})
+                tie_if_unconn(p, gnd);
+            for (const char *p : {"OREG_CE_A", "OREG_CE_B", "OREG_ECC_CE_A", "OREG_ECC_CE_B", "OREG_CAS_CE_A",
+                                  "OREG_CAS_CE_B"})
+                tie_if_unconn(p, vcc);
         }
     }
     if (!rules.empty())
