@@ -2197,7 +2197,9 @@ void XC7Packer::pack_gt()
         dict<IdString, XFormRule> us_rules;
         for (const auto &p : {std::make_pair("GTYE4_CHANNEL", "GTYE4_CHANNEL_GTYE4_CHANNEL"),
                               std::make_pair("GTYE4_COMMON", "GTYE4_COMMON_GTYE4_COMMON"),
-                              std::make_pair("PCIE40E4", "PCIE40E4_PCIE40E4")}) {
+                              std::make_pair("PCIE40E4", "PCIE40E4_PCIE40E4"),
+                              std::make_pair("SYSMONE4", "SYSMONE4_SYSMONE4"),
+                              std::make_pair("CMACE4", "CMACE4_BEL")}) {
             IdString src = ctx->id(p.first), dst = ctx->id(p.second);
             bool used = false;
             for (auto &cell : ctx->cells)
@@ -2333,7 +2335,8 @@ void XC7Packer::pack_gt()
                 ctx->id("GTYE4_CHANNEL_GTYE4_CHANNEL"), ctx->id("GTYE4_COMMON_GTYE4_COMMON"),
                 ctx->id("PCIE40E4_PCIE40E4"),           ctx->id("IBUFDS0_GTYE4"),
                 ctx->id("IBUFDS1_GTYE4"),               ctx->id("BUFG_GT_BUFG_GT"),
-                ctx->id("BUFG_GT_BUFG_GT_SYNC")};
+                ctx->id("BUFG_GT_BUFG_GT_SYNC"),        ctx->id("SYSMONE4_SYSMONE4"),
+                ctx->id("CMACE4_BEL")};
         bool any_gt_loc = std::any_of(ctx->cells.begin(), ctx->cells.end(), [&](const auto &cell) {
             return gt_types.count(cell.second->type) && cell.second->attrs.count(id_LOC);
         });

@@ -378,6 +378,10 @@ void XilinxImpl::update_logic_bel(BelId bel, CellInfo *cell)
         ts.eights[(z >> 4) + 1].dirty = true;
         ts.eights[(z >> 4) + 2].dirty = true;
         break;
+    case BEL_F9MUX:
+        ts.eights[3].dirty = true;
+        ts.eights[4].dirty = true;
+        break;
     case BEL_CARRY4:
         for (int i = ((z >> 4) / 4) * 4; i < (((z >> 4) / 4) + 1) * 4; i++)
             ts.eights[i].dirty = true;
@@ -1319,6 +1323,7 @@ void XilinxImpl::configurePlacerStatic(PlacerStaticCfg &cfg)
     cfg.glbBufTypes.insert(id_BUFG_BUFG);
     if (ctx->args.device.size() >= 4 && ctx->args.device.substr(0, 4) == "xcku") {
         cfg.glbBufTypes.insert(id_BUFCE_BUFCE);
+        cfg.glbBufTypes.insert(id_BUFGCE_DIV_BUFGCE_DIV);
         cfg.glbBufTypes.insert(ctx->id("BUFG_GT_BUFG_GT"));
     }
 

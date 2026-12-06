@@ -667,7 +667,10 @@ void XilinxPacker::pack_muxfs()
         CellInfo *ci = cell.second.get();
         ci->attrs.erase(id_MUX_TREE_ROOT);
         if (ci->type == id_MUXF9) {
-            log_error("MUXF9 is not supported on xc7!\n");
+            if (boost::starts_with(ctx->args.device, "xcku"))
+                mux_roots.push_back(ci);
+            else
+                log_error("MUXF9 is not supported on xc7!\n");
         } else if (ci->type == id_MUXF8) {
             NetInfo *o = ci->getPort(id_O);
             if (o == nullptr || o->users.entries() != 1 || (*o->users.begin()).cell->type != id_MUXF9 ||
@@ -694,14 +697,15 @@ void XilinxPacker::pack_muxfs()
 void XilinxPacker::finalise_muxfs()
 {
     dict<IdString, XFormRule> muxf_rules;
+    const bool is_usplus = boost::starts_with(ctx->args.device, "xcku");
     muxf_rules[id_MUXF9].new_type = id_F9MUX;
     muxf_rules[id_MUXF9].port_xform[id_I0] = id_0;
     muxf_rules[id_MUXF9].port_xform[id_I1] = id_1;
     muxf_rules[id_MUXF9].port_xform[id_S] = id_S0;
     muxf_rules[id_MUXF9].port_xform[id_O] = id_OUT;
-    muxf_rules[id_MUXF8].new_type = id_SELMUX2_1;
+    muxf_rules[id_MUXF8].new_type = is_usplus ? id_F8MUX : id_SELMUX2_1;
     muxf_rules[id_MUXF8].port_xform = muxf_rules[id_MUXF9].port_xform;
-    muxf_rules[id_MUXF7].new_type = id_SELMUX2_1;
+    muxf_rules[id_MUXF7].new_type = is_usplus ? id_F7MUX : id_SELMUX2_1;
     muxf_rules[id_MUXF7].port_xform = muxf_rules[id_MUXF9].port_xform;
     generic_xform(muxf_rules, true);
 }

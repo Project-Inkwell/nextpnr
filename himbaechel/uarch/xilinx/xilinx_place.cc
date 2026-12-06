@@ -43,12 +43,15 @@ NEXTPNR_NAMESPACE_BEGIN
 
 bool XilinxImpl::xc7_logic_tile_valid(IdString tile_type, const LogicTileStatus &lts) const
 {
-    bool is_slicem = (tile_type == id_CLBLM_L) || (tile_type == id_CLBLM_R);
+    const bool is_usplus = boost::starts_with(ctx->args.device, "xcku");
+    bool is_slicem = (tile_type == id_CLBLM_L) || (tile_type == id_CLBLM_R) || (tile_type == ctx->id("CLEM")) ||
+                     (tile_type == ctx->id("CLEM_R"));
+    const int addr_lane = is_usplus ? 7 : 3;
     bool tile_is_memory = false;
-    if (lts.cells[(3 << 4) | BEL_6LUT] != nullptr && get_tags(lts.cells[(3 << 4) | BEL_6LUT])->lut.is_memory)
+    if (lts.cells[(addr_lane << 4) | BEL_6LUT] != nullptr && get_tags(lts.cells[(addr_lane << 4) | BEL_6LUT])->lut.is_memory)
         tile_is_memory = true;
     bool small_memory = false;
-    if (lts.cells[(3 << 4) | BEL_5LUT] != nullptr && get_tags(lts.cells[(3 << 4) | BEL_5LUT])->lut.is_memory)
+    if (lts.cells[(addr_lane << 4) | BEL_5LUT] != nullptr && get_tags(lts.cells[(addr_lane << 4) | BEL_5LUT])->lut.is_memory)
         small_memory = true;
     NetInfo *wclk = nullptr;
     // polarity of the write clock: the half-slice clock inverter is shared with the flipflops
@@ -62,6 +65,30 @@ bool XilinxImpl::xc7_logic_tile_valid(IdString tile_type, const LogicTileStatus 
     // later as an unroutable "Pin 'DI1'/'WE' of bel ... has no associated
     // wire".  A cheap O(16) scan here closes that hole for both the 6LUT
     // and 5LUT bels.  (Port of nextpnr-xilinx arch_place.cc.)
+    if (is_usplus && is_slicem) {
+        NetInfo *site_we = nullptr, *site_wclk = nullptr;
+        bool site_wclk_inv = false;
+        for (int i = 0; i < 8; i++) {
+            for (int k = 0; k < 2; k++) {
+                auto lut = get_tags(lts.cells[(i << 4) | (BEL_6LUT + k)]);
+                if (lut == nullptr || (!lut->lut.is_memory && !lut->lut.is_srl))
+                    continue;
+                if (lut->lut.we != nullptr) {
+                    if (site_we == nullptr)
+                        site_we = lut->lut.we;
+                    else if (site_we != lut->lut.we)
+                        return false;
+                }
+                if (lut->lut.wclk != nullptr) {
+                    if (site_wclk == nullptr) {
+                        site_wclk = lut->lut.wclk;
+                        site_wclk_inv = lut->lut.wclk_inv;
+                    } else if (site_wclk != lut->lut.wclk || site_wclk_inv != lut->lut.wclk_inv)
+                        return false;
+                }
+            }
+        }
+    }
     if (!is_slicem) {
         for (int i = 0; i < 8; i++) {
             auto l6 = get_tags(lts.cells[(i << 4) | BEL_6LUT]);
@@ -198,7 +225,7 @@ bool XilinxImpl::xc7_logic_tile_valid(IdString tile_type, const LogicTileStatus 
                     DBG();
                     return false;
                 } // Memory and SRLs only valid in SLICEMs
-                if (lut6->lut.is_srl && (i >= 4)) {
+                if (!is_usplus && lut6->lut.is_srl && (i >= 4)) {
                     DBG();
                     return false;
                 }
@@ -296,6 +323,9 @@ bool XilinxImpl::xc7_logic_tile_valid(IdString tile_type, const LogicTileStatus 
             // Eights B, F: F8MUX uses X input
             if (i == 1 || i == 5)
                 mux_cell = lts.cells[(i - 1) << 4 | BEL_F8MUX];
+            // Eight D: F9MUX uses DX input (UltraScale+)
+            if (i == 3)
+                mux_cell = lts.cells[BEL_F9MUX];
             auto mux = get_tags(mux_cell);
             if (mux) {
                 if (!x_net)
@@ -307,12 +337,22 @@ bool XilinxImpl::xc7_logic_tile_valid(IdString tile_type, const LogicTileStatus 
             }
 
             CellInfo *out_fmux_cell = nullptr;
-            // Subslices A, C: F7MUX connects to F7F8 out
-            if (i == 0 || i == 2 || i == 4 || i == 6)
-                out_fmux_cell = lts.cells[(i << 4) | BEL_F7MUX];
-            // Subslices B: F8MUX connects to F7F8 out
-            if (i == 1 || i == 5)
-                out_fmux_cell = lts.cells[(i - 1) << 4 | BEL_F8MUX];
+            if (boost::starts_with(ctx->args.device, "xcku")) {
+                // UltraScale+ SLICEL/SLICEM: F7MUX -> B/D/F/H, F8MUX -> C/G, F9MUX -> E
+                if (i == 1 || i == 3 || i == 5 || i == 7)
+                    out_fmux_cell = lts.cells[((i - 1) << 4) | BEL_F7MUX];
+                if (i == 2 || i == 6)
+                    out_fmux_cell = lts.cells[((i - 2) << 4) | BEL_F8MUX];
+                if (i == 4)
+                    out_fmux_cell = lts.cells[BEL_F9MUX];
+            } else {
+                // 7-series: Subslices A, C: F7MUX connects to F7F8 out
+                if (i == 0 || i == 2 || i == 4 || i == 6)
+                    out_fmux_cell = lts.cells[(i << 4) | BEL_F7MUX];
+                // Subslices B: F8MUX connects to F7F8 out
+                if (i == 1 || i == 5)
+                    out_fmux_cell = lts.cells[(i - 1) << 4 | BEL_F8MUX];
+            }
 
             CellInfo *carry_cell = lts.cells[BEL_CARRY8] ? lts.cells[BEL_CARRY8] : lts.cells[((i / 4) << 6) | BEL_CARRY4];
             int carry_idx = lts.cells[BEL_CARRY8] ? i : (i % 4);
@@ -415,13 +455,13 @@ bool XilinxImpl::xc7_logic_tile_valid(IdString tile_type, const LogicTileStatus 
 
             // collision with top address bits
             if (tile_is_memory && !small_memory) {
-                auto top_lut = get_tags(lts.cells[(3 << 4) | BEL_6LUT]);
+                auto top_lut = get_tags(lts.cells[(addr_lane << 4) | BEL_6LUT]);
                 if (top_lut) {
-                    if ((i == 2) && x_net != top_lut->lut.address_msb[0]) {
+                    if ((i == addr_lane - 1) && x_net != top_lut->lut.address_msb[0]) {
                         DBG();
                         return false;
                     }
-                    if ((i == 1) && x_net != top_lut->lut.address_msb[1]) {
+                    if ((i == addr_lane - 2) && x_net != top_lut->lut.address_msb[1]) {
                         DBG();
                         return false;
                     }
@@ -529,9 +569,11 @@ bool XilinxImpl::xc7_logic_tile_valid(IdString tile_type, const LogicTileStatus 
             // the same SLICEM half and then fail routing on
             // SITEWIRE/SLICE_*/WEMUX_OUT.  (Port of nextpnr-xilinx ccfae5ae,
             // from gatecat/nextpnr-xilinx#98.)
-            if (i == 0) {
+            if (i == 0 || is_usplus) {
                 NetInfo *we = nullptr;
-                for (int z = 4 * i; z < 4 * (i + 1); z++) {
+                const int z_lo = is_usplus ? 0 : 4 * i;
+                const int z_hi = is_usplus ? 8 : 4 * (i + 1);
+                for (int z = z_lo; z < z_hi; z++) {
                     for (int k = 0; k < 2; k++) {
                         auto lut = get_tags(lts.cells[z << 4 | (BEL_6LUT + k)]);
                         bool lut_is_absent = lut == nullptr;
@@ -596,7 +638,7 @@ bool XilinxImpl::xc7_logic_tile_valid(IdString tile_type, const LogicTileStatus 
                         }
                     } else {
                         clk = ff->ff.clk;
-                        const bool ff_in_the_memory_half = i == 0 && wclk != nullptr;
+                        const bool ff_in_the_memory_half = !is_usplus && i == 0 && wclk != nullptr;
                         const bool ff_clock_is_not_wclk = clk != wclk;
                         const bool ff_polarity_is_not_wclk = ff->ff.is_clkinv != wclk_inv;
                         if (ff_in_the_memory_half && (ff_clock_is_not_wclk || ff_polarity_is_not_wclk)) {

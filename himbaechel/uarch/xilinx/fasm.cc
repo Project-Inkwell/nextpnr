@@ -5836,13 +5836,59 @@ struct FasmBackend
                 out << (((i >> entry.second) & 1) ? '1' : '0');
             out << std::endl;
         }
+        dict<std::string, bool> slicem_lclk_inv;
         for (auto &entry : by_6lut) {
-            std::vector<bool> init = get_lut_init(entry.second.first, entry.second.second);
-            out << usplus_element(entry.first) << ".EQN[63:0] = 64'b";
+            CellInfo *lut6 = entry.second.first;
+            CellInfo *lut5 = entry.second.second;
+            std::string orig_type = lut6 ? str_or_default(lut6->attrs, id_X_ORIG_TYPE) : "";
+            const bool is_srl16 = orig_type == "SRL16E" || orig_type == "SRLC16E";
+            const bool is_srl32 = orig_type == "SRLC32E";
+            const bool is_srl = is_srl16 || is_srl32;
+            const bool is_dram = lut6 && lut6->attrs.count(id_X_LUT_AS_DRAM);
+            std::vector<bool> init;
+            if (is_srl) {
+                // UltraScale+ SLICEM stores each shift-register bit k as a
+                // complementary pair (2k+1 = bit, 2k = !bit); SRL16 occupies
+                // the upper half (A6 tied high).
+                init.assign(64, false);
+                const Property &ip = get_or_default(lut6->params, id_INIT, Property(0, is_srl16 ? 16 : 32));
+                const int nbits = is_srl16 ? 16 : 32;
+                const int base = is_srl16 ? 32 : 0;
+                for (int k = 0; k < nbits; k++) {
+                    const bool b = (k < int(ip.str.size())) && (ip.str.at(k) == '1');
+                    init[base + 2 * k + 1] = b;
+                    init[base + 2 * k] = !b;
+                }
+            } else {
+                init = get_lut_init(lut6, lut5);
+            }
+            const std::string elem = usplus_element(entry.first);
+            out << elem << ".EQN[63:0] = 64'b";
             for (int i = 63; i >= 0; i--)
                 out << (init.at(i) ? '1' : '0');
             out << std::endl;
+            if (is_srl || is_dram) {
+                write_usplus_setting(entry.first, "LUTMODE", "RAM");
+                if (is_srl) {
+                    write_usplus_setting(entry.first, "LUTRAMMODE", is_srl16 ? "SRL16" : "SRL32");
+                } else {
+                    const std::string dtype = str_or_default(lut6->attrs, ctx->id("X_DRAM_ORIG_TYPE"), orig_type);
+                    std::string mode = "SPRAM64";
+                    if (dtype == "RAM32X1S")
+                        mode = "SPRAM32";
+                    else if (dtype == "RAM32X1D" || dtype == "RAMD32")
+                        mode = "DPRAM32";
+                    else if (dtype == "RAM64X1D")
+                        mode = "DPRAM64";
+                    write_usplus_setting(entry.first, "LUTRAMMODE", mode);
+                }
+                const std::string site_prefix = elem.substr(0, elem.rfind('.'));
+                const bool inv = int_or_default(lut6->params, id_IS_WCLK_INVERTED, 0) != 0;
+                slicem_lclk_inv[site_prefix] = inv;
+            }
         }
+        for (auto &kv : slicem_lclk_inv)
+            out << kv.first << ".LCLKINV.INVERT." << (kv.second ? "TRUE" : "FALSE") << std::endl;
     }
 
     // Each block RAM's settings, as Vivado states a RAMB36E2's or a
@@ -6129,6 +6175,20 @@ struct FasmBackend
                 continue;
             if (ci->type == id_BUFCE_BUFCE) {
                 write_usplus_setting(ci->bel, "CE_TYPE", str_or_default(ci->params, ctx->id("CE_TYPE"), "SYNC"));
+            } else if (ci->type == id_BUFGCE_DIV_BUFGCE_DIV) {
+                const std::string element = usplus_element(ci->bel);
+                const std::string site_prefix = element.substr(0, element.rfind('.'));
+                const int div = int_or_default(ci->params, ctx->id("BUFGCE_DIVIDE"), 1);
+                const int ce_inv = int_or_default(ci->params, ctx->id("IS_CE_INVERTED"), 0) != 0;
+                const int clr_inv = int_or_default(ci->params, ctx->id("IS_CLR_INVERTED"), 0) != 0;
+                const int i_inv = int_or_default(ci->params, ctx->id("IS_I_INVERTED"), 0) != 0;
+                out << element << ".BUFGCE_DIVIDE." << div << std::endl;
+                out << element << ".IS_CE_INVERTED[0:0] = 1'b" << ce_inv << std::endl;
+                out << element << ".IS_CLR_INVERTED[0:0] = 1'b" << clr_inv << std::endl;
+                out << element << ".IS_I_INVERTED[0:0] = 1'b" << i_inv << std::endl;
+                out << site_prefix << ".CEINV.INVERT." << (ce_inv ? "TRUE" : "FALSE") << std::endl;
+                out << site_prefix << ".CLRINV.INVERT." << (clr_inv ? "TRUE" : "FALSE") << std::endl;
+                out << site_prefix << ".IINV.INVERT." << (i_inv ? "TRUE" : "FALSE") << std::endl;
             } else if (ci->type == ctx->id("STARTUP")) {
                 write_usplus_setting(ci->bel, "PROG_USR", "FALSE");
                 for (auto &pin : startup_pins) {
@@ -6140,10 +6200,25 @@ struct FasmBackend
                        ci->type.str(ctx) == "GTYE4_COMMON_GTYE4_COMMON" ||
                        ci->type.str(ctx) == "PCIE40E4_PCIE40E4" || ci->type.str(ctx) == "IBUFDS0_GTYE4" ||
                        ci->type.str(ctx) == "IBUFDS1_GTYE4" || ci->type.str(ctx) == "BUFG_GT_BUFG_GT" ||
-                       ci->type.str(ctx) == "BUFG_GT_BUFG_GT_SYNC") {
+                       ci->type.str(ctx) == "BUFG_GT_BUFG_GT_SYNC" || ci->type.str(ctx) == "SYSMONE4_SYSMONE4" ||
+                       ci->type.str(ctx) == "CMACE4_BEL") {
                 const std::string element = usplus_element(ci->bel);
-                if (ci->params.empty())
+                if (ci->params.empty() && ci->type.str(ctx) != "SYSMONE4_SYSMONE4")
                     out << element << ".USED" << std::endl;
+                if (ci->type.str(ctx) == "SYSMONE4_SYSMONE4") {
+                    const std::string site_prefix = element.substr(0, element.rfind('.'));
+                    out << site_prefix << ".OPTINV_DCLK.INVERT."
+                        << (int_or_default(ci->params, ctx->id("IS_DCLK_INVERTED"), 0) ? "TRUE" : "FALSE") << std::endl;
+                    out << site_prefix << ".OPTINV_CONVSTCLK.INVERT."
+                        << (int_or_default(ci->params, ctx->id("IS_CONVSTCLK_INVERTED"), 0) ? "TRUE" : "FALSE")
+                        << std::endl;
+                    for (int reg = 0x48; reg <= 0x6F; reg++) {
+                        char rname[16];
+                        snprintf(rname, sizeof(rname), "INIT_%02X", reg);
+                        if (!ci->params.count(ctx->id(rname)))
+                            out << element << "." << rname << "[15:0] = 16'b0000000000000000" << std::endl;
+                    }
+                }
                 // Which reference clock pins of a channel carry a clock, as
                 // Vivado states it (mgtrefclk1_USED TRUE for the PCIe core's
                 // clock on GTREFCLK1): a pin tied to a constant carries none.
@@ -6170,6 +6245,9 @@ struct FasmBackend
                 }
                 for (auto &param : ci->params) {
                     const std::string name = param.first.str(ctx);
+                    if (ci->type.str(ctx) == "SYSMONE4_SYSMONE4" &&
+                        (name == "IS_DCLK_INVERTED" || name == "IS_CONVSTCLK_INVERTED" || name == "SIM_DEVICE"))
+                        continue;
                     const Property &value = param.second;
                     if (value.is_string) {
                         out << element << "." << name << "." << usplus_real(value.as_string()) << std::endl;

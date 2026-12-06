@@ -296,6 +296,12 @@ void XC7Packer::prepare_clocking()
             }
         } else if (has_bufce_sites && ci->type == ctx->id("BUFG_GT_SYNC")) {
             ci->type = ctx->id("BUFG_GT_BUFG_GT_SYNC");
+        } else if (has_bufce_sites && ci->type == ctx->id("BUFGCE_DIV")) {
+            ci->type = id_BUFGCE_DIV_BUFGCE_DIV;
+        } else if (has_bufce_sites && (ci->type == ctx->id("MMCME4_ADV") || ci->type == ctx->id("MMCME4_BASE"))) {
+            ci->type = ctx->id("MMCM_MMCM_TOP");
+        } else if (has_bufce_sites && (ci->type == ctx->id("PLLE4_ADV") || ci->type == ctx->id("PLLE4_BASE"))) {
+            ci->type = ctx->id("PLL_PLL_TOP");
         } else if (ci->type == id_BUFG) {
             ci->type = id_BUFGCTRL;
             ci->renamePort(id_I, id_I0);

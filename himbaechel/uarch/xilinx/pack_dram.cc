@@ -260,7 +260,7 @@ void XilinxPacker::pack_dram()
         dram_groups[dcs].push_back(ci);
     }
 
-    int height = /*ctx->xc7 ? 4 : 8*/ 4;
+    int height = ctx->args.device.rfind("xcku", 0) == 0 ? 8 : 4;
     // Grouped DRAM
     for (auto &group : dram_groups) {
         auto &cs = group.first;
@@ -326,39 +326,43 @@ void XilinxPacker::pack_dram()
 
                 packed_cells.insert(cell->name);
             }
-        } else if (cs.memtype == id_RAM64X1S) {
+        } else if (cs.memtype == id_RAM64X1S || cs.memtype == id_RAM32X1S) {
+            const bool is_32 = cs.memtype == id_RAM32X1S;
             int z = height - 1;
             CellInfo *base = nullptr;
             for (auto cell : group.second) {
-                NPNR_ASSERT(cell->type == id_RAM64X1S); // FIXME
+                NPNR_ASSERT(cell->type == id_RAM64X1S || cell->type == id_RAM32X1S);
 
-                // A full site means the next cell starts a fresh one, which
-                // the placer places anywhere, as the RAM64X1D path does.
-                // Testing z - 1 here left the bottom LUT of every site
-                // unused, so a 64-deep memory was spread over three slices
-                // holding three LUT-RAMs each instead of two holding four --
-                // the shape the packer's own regression case
-                // (demo-projects/regression/lutram-ram64x1s) asserts against.
                 const bool site_is_full = (z < 0);
                 if (site_is_full) {
                     z = height - 1;
                     base = nullptr;
                 }
 
-                std::vector<NetInfo *> address(cs.wa.begin(), cs.wa.begin() + std::min<size_t>(cs.wa.size(), 6));
-                // The replacement LUT drives this net, so the RAM cell that
-                // drives it today has to let go first: connectPort() asserts
-                // that a net's output has no other driver, and without this
-                // the packer aborts on any design that infers a 64-deep
-                // single-port memory (yosys memory_libmap emits RAM64X1S for
-                // it), which is the shape demo-projects/regression/
-                // lutram-ram64x1s and lutram-clkinv both reach.
                 NetInfo *o = cell->getPort(id_O);
                 cell->disconnectPort(id_O);
-                CellInfo *ram = create_dram_lut(cell->name.str(ctx) + "/ADDR", base, cs, address, cell->getPort(id_D),
-                                                o, z, cell);
-                if (cell->params.count(id_INIT))
-                    ram->params[id_INIT] = cell->params[id_INIT];
+                CellInfo *ram = nullptr;
+                if (is_32) {
+                    std::vector<NetInfo *> address(cs.wa.begin(), cs.wa.begin() + std::min<size_t>(cs.wa.size(), 5));
+                    ram = create_dram32_lut(cell->name.str(ctx) + "/ADDR", base, cs, address, cell->getPort(id_D), o,
+                                            false, z, cell);
+                    ram->ports[id_A6].name = id_A6;
+                    ram->ports[id_A6].type = PORT_IN;
+                    ram->connectPort(id_A6, ctx->nets[ctx->id("$PACKER_VCC_NET")].get());
+                } else {
+                    std::vector<NetInfo *> address(cs.wa.begin(), cs.wa.begin() + std::min<size_t>(cs.wa.size(), 6));
+                    ram = create_dram_lut(cell->name.str(ctx) + "/ADDR", base, cs, address, cell->getPort(id_D), o, z,
+                                          cell);
+                }
+                ram->attrs[ctx->id("X_DRAM_ORIG_TYPE")] = cell->type.str(ctx);
+                if (cell->params.count(id_INIT)) {
+                    if (is_32) {
+                        uint64_t lo = cell->params[id_INIT].as_int64() & 0xFFFFFFFFULL;
+                        ram->params[id_INIT] = Property((lo << 32) | lo, 64);
+                    } else {
+                        ram->params[id_INIT] = cell->params[id_INIT];
+                    }
+                }
                 if (base == nullptr)
                     base = ram;
                 z--;
