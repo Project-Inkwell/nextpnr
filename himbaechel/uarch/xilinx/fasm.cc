@@ -6189,6 +6189,28 @@ struct FasmBackend
                 out << site_prefix << ".CEINV.INVERT." << (ce_inv ? "TRUE" : "FALSE") << std::endl;
                 out << site_prefix << ".CLRINV.INVERT." << (clr_inv ? "TRUE" : "FALSE") << std::endl;
                 out << site_prefix << ".IINV.INVERT." << (i_inv ? "TRUE" : "FALSE") << std::endl;
+            } else if (ci->type == id_PLL_PLL_TOP) {
+                const std::string element = usplus_element(ci->bel);
+                const std::string site_prefix = element.substr(0, element.rfind('.'));
+                const int mult = int_or_default(ci->params, ctx->id("CLKFBOUT_MULT"), 8);
+                const int div0 = int_or_default(ci->params, ctx->id("CLKOUT0_DIVIDE"), 1);
+                out << site_prefix << ".PLLE4_BASE.CLKFBOUT_MULT." << mult << std::endl;
+                out << site_prefix << ".PLLE4_BASE.CLKOUT0_DIVIDE." << div0 << std::endl;
+            } else if (ci->type == id_MMCM_MMCM_TOP) {
+                const std::string element = usplus_element(ci->bel);
+                const std::string site_prefix = element.substr(0, element.rfind('.'));
+                auto real_param = [&](const char *name, const char *def) {
+                    auto it = ci->params.find(ctx->id(name));
+                    if (it == ci->params.end())
+                        return std::string(def);
+                    if (it->second.is_string)
+                        return usplus_real(it->second.as_string());
+                    return std::to_string(it->second.as_int64()) + ".0";
+                };
+                out << site_prefix << ".MMCME4_BASE.CLKFBOUT_MULT_F." << real_param("CLKFBOUT_MULT_F", "8.0")
+                    << std::endl;
+                out << site_prefix << ".MMCME4_BASE.CLKOUT0_DIVIDE_F." << real_param("CLKOUT0_DIVIDE_F", "8.0")
+                    << std::endl;
             } else if (ci->type == ctx->id("STARTUP")) {
                 write_usplus_setting(ci->bel, "PROG_USR", "FALSE");
                 for (auto &pin : startup_pins) {

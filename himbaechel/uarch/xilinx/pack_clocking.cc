@@ -380,6 +380,46 @@ void XC7Packer::pack_plls()
                 ci->disconnectPort(id_CLKFBIN);
                 ci->connectPort(id_CLKFBIN, ctx->nets.at(ctx->id("$PACKER_VCC_NET")).get());
             }
+            // Vivado ties constant-low RST/PWRDWN to VCC_WIRE and enables the
+            // site's RSTINV/PWRDWNINV (baked into functions_cmt_l.json).
+            auto tie_gnd_to_vcc = [&](const char *port_name, const char *inv_param) {
+                if (int_or_default(ci->params, ctx->id(inv_param), 0) != 0)
+                    return;
+                IdString p = ctx->id(port_name);
+                NetInfo *n = ci->getPort(p);
+                if (n == nullptr || n->name == ctx->id("$PACKER_GND_NET")) {
+                    if (n != nullptr)
+                        ci->disconnectPort(p);
+                    ci->connectPort(p, ctx->nets.at(ctx->id("$PACKER_VCC_NET")).get());
+                }
+            };
+            tie_gnd_to_vcc("RST", "IS_RST_INVERTED");
+            tie_gnd_to_vcc("PWRDWN", "IS_PWRDWN_INVERTED");
+        } else if (ci->type == id_PLL_PLL_TOP) {
+            const std::string comp = str_or_default(ci->params, id_COMPENSATION, "INTERNAL");
+            NetInfo *fbin = ci->getPort(id_CLKFBIN);
+            const bool self_fb = fbin != nullptr && fbin->driver.cell == ci;
+            if (comp == "INTERNAL" || (comp == "AUTO" && (fbin == nullptr || self_fb))) {
+                if (fbin != nullptr) {
+                    ci->disconnectPort(id_CLKFBIN);
+                    if (self_fb && fbin->users.empty())
+                        ci->disconnectPort(ctx->id("CLKFBOUT"));
+                }
+                ci->connectPort(id_CLKFBIN, ctx->nets.at(ctx->id("$PACKER_VCC_NET")).get());
+            }
+            auto tie_gnd_to_vcc = [&](const char *port_name, const char *inv_param) {
+                if (int_or_default(ci->params, ctx->id(inv_param), 0) != 0)
+                    return;
+                IdString p = ctx->id(port_name);
+                NetInfo *n = ci->getPort(p);
+                if (n == nullptr || n->name == ctx->id("$PACKER_GND_NET")) {
+                    if (n != nullptr)
+                        ci->disconnectPort(p);
+                    ci->connectPort(p, ctx->nets.at(ctx->id("$PACKER_VCC_NET")).get());
+                }
+            };
+            tie_gnd_to_vcc("RST", "IS_RST_INVERTED");
+            tie_gnd_to_vcc("PWRDWN", "IS_PWRDWN_INVERTED");
         }
     }
 }
@@ -420,8 +460,9 @@ void XC7Packer::preplace_clocking()
     // resolving one names every site of the device, and those names are
     // IdStrings the rest of the flow would otherwise create later.
     const pool<IdString> clocking_types{
-            id_BUFGCTRL,    id_BUFG_BUFG,           id_BUFHCE_BUFHCE,        id_MMCM_MMCM_TOP,
-            id_PLL_PLL_TOP, id_PLLE2_ADV_PLLE2_ADV, id_MMCME2_ADV_MMCME2_ADV};
+            id_BUFGCTRL,    id_BUFG_BUFG,           id_BUFHCE_BUFHCE,        id_BUFCE_BUFCE,
+            id_BUFGCE_DIV_BUFGCE_DIV, id_MMCM_MMCM_TOP, id_PLL_PLL_TOP, id_PLLE2_ADV_PLLE2_ADV,
+            id_MMCME2_ADV_MMCME2_ADV};
     const bool a_clocking_cell_has_a_loc = std::any_of(ctx->cells.begin(), ctx->cells.end(), [&](const auto &cell) {
         return clocking_types.count(cell.second->type) && cell.second->attrs.count(id_LOC);
     });
@@ -440,7 +481,14 @@ void XC7Packer::preplace_clocking()
                 did_something |= try_preplace(ci, id_I);
             else if (ci->type == id_BUFHCE_BUFHCE)
                 did_something |= try_preplace(ci, id_I);
-            else if (ci->type.in(id_MMCM_MMCM_TOP, id_PLL_PLL_TOP, id_PLLE2_ADV_PLLE2_ADV, id_MMCME2_ADV_MMCME2_ADV))
+            else if (ci->type.in(id_BUFCE_BUFCE, id_BUFGCE_DIV_BUFGCE_DIV)) {
+                NetInfo *in = ci->getPort(id_I);
+                if (in != nullptr && in->driver.cell != nullptr &&
+                    in->driver.cell->type.in(id_MMCM_MMCM_TOP, id_PLL_PLL_TOP))
+                    did_something |= try_preplace(ci, id_I);
+            } else if (ci->type == id_PLL_PLL_TOP)
+                did_something |= try_preplace(ci, ctx->id("CLKIN"));
+            else if (ci->type.in(id_MMCM_MMCM_TOP, id_PLLE2_ADV_PLLE2_ADV, id_MMCME2_ADV_MMCME2_ADV))
                 did_something |= try_preplace(ci, id_CLKIN1);
         }
     } while (did_something);
@@ -765,13 +813,16 @@ void XilinxImpl::route_clocks()
             is_global = true;
         else if (feeds_only_a_bufr)
             is_global = true;
-        else if (clk_net->driver.cell->type.in(id_PLLE2_ADV_PLLE2_ADV, id_MMCME2_ADV_MMCME2_ADV) &&
+        else if (clk_net->driver.cell->type.in(id_PLLE2_ADV_PLLE2_ADV, id_MMCME2_ADV_MMCME2_ADV, id_PLL_PLL_TOP,
+                                               id_MMCM_MMCM_TOP) &&
                  clk_net->users.entries() == 1 &&
                  ((*clk_net->users.begin()).cell->type.in(id_BUFGCTRL, id_BUFCE_BUFCE, id_BUFGCE_DIV_BUFGCE_DIV)))
             is_global = true;
         else if (clk_net->users.entries() == 1 &&
-                 (*clk_net->users.begin()).cell->type.in(id_PLLE2_ADV_PLLE2_ADV, id_MMCME2_ADV_MMCME2_ADV) &&
-                 (*clk_net->users.begin()).port == id_CLKIN1)
+                 (*clk_net->users.begin())
+                         .cell->type.in(id_PLLE2_ADV_PLLE2_ADV, id_MMCME2_ADV_MMCME2_ADV, id_PLL_PLL_TOP,
+                                        id_MMCM_MMCM_TOP) &&
+                 ((*clk_net->users.begin()).port == id_CLKIN1 || (*clk_net->users.begin()).port == ctx->id("CLKIN")))
             is_global = true;
         if (!is_global)
             continue;
