@@ -197,18 +197,34 @@ void XC7Packer::decompose_iob(CellInfo *xil_iob, bool is_hr, const std::string &
         if (xil_iob->type.in(id_IBUF_INTERMDISABLE, id_IOBUF_INTERMDISABLE))
             ibuf_type = id_IBUF_INTERMDISABLE;
 
-        if (is_xcup_io_tile(ctx->get_tile_type(site.tile).str(ctx)))
-            log_error("%s '%s': an input buffer on an UltraScale+ bank is not packed yet\n", xil_iob->type.c_str(ctx),
-                      ctx->nameOf(xil_iob));
-        CellInfo *inbuf = insert_ibuf(int_name(xil_iob->name, "IBUF", is_se_iobuf), ibuf_type, pad_net, top_out);
         std::string tile = ctx->get_tile_type(site.tile).str(ctx);
-        bool is_hp_bank = boost::contains(tile, "IOB18");
-        if (is_hp_bank)
-            ctx->bindBel(uarch->get_site_bel(site, ctx->id("IOB18.INBUF_DCIEN")), inbuf, STRENGTH_LOCKED);
-        else
-            ctx->bindBel(uarch->get_site_bel(site, ctx->id("IOB33.INBUF_EN")), inbuf, STRENGTH_LOCKED);
-        xil_iob->movePortTo(id_IBUFDISABLE, inbuf, id_IBUFDISABLE);
-        xil_iob->movePortTo(id_INTERMDISABLE, inbuf, id_INTERMDISABLE);
+        if (is_xcup_io_tile(tile)) {
+            if (is_se_iobuf)
+                log_error("%s '%s': bidirectional IOBUF on an UltraScale+ bank is not packed yet\n",
+                          xil_iob->type.c_str(ctx), ctx->nameOf(xil_iob));
+            NetInfo *mid = ctx->createNet(int_name(xil_iob->name, "INBUF_O", true));
+            CellInfo *inbuf = create_cell(id_INBUF, int_name(xil_iob->name, "INBUF", true));
+            inbuf->type = id_IOB_INBUF;
+            inbuf->connectPort(id_PAD, pad_net);
+            inbuf->connectPort(id_O, mid);
+            ctx->bindBel(uarch->get_site_bel(site, ctx->id("INBUF")), inbuf, STRENGTH_LOCKED);
+
+            CellInfo *ctrl = create_cell(id_IBUFCTRL, int_name(xil_iob->name, "IBUFCTRL", true));
+            ctrl->type = id_IOB_IBUFCTRL;
+            ctrl->connectPort(id_I, mid);
+            ctrl->connectPort(id_O, top_out);
+            xil_iob->movePortTo(id_IBUFDISABLE, ctrl, id_IBUFDISABLE);
+            ctx->bindBel(uarch->get_site_bel(site, ctx->id("IBUFCTRL")), ctrl, STRENGTH_LOCKED);
+        } else {
+            CellInfo *inbuf = insert_ibuf(int_name(xil_iob->name, "IBUF", is_se_iobuf), ibuf_type, pad_net, top_out);
+            bool is_hp_bank = boost::contains(tile, "IOB18");
+            if (is_hp_bank)
+                ctx->bindBel(uarch->get_site_bel(site, ctx->id("IOB18.INBUF_DCIEN")), inbuf, STRENGTH_LOCKED);
+            else
+                ctx->bindBel(uarch->get_site_bel(site, ctx->id("IOB33.INBUF_EN")), inbuf, STRENGTH_LOCKED);
+            xil_iob->movePortTo(id_IBUFDISABLE, inbuf, id_IBUFDISABLE);
+            xil_iob->movePortTo(id_INTERMDISABLE, inbuf, id_INTERMDISABLE);
+        }
     }
 
     if (is_se_obuf || is_se_iobuf) {

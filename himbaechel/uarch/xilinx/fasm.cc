@@ -6132,9 +6132,9 @@ struct FasmBackend
         }
     }
 
-    // Each output buffer of an UltraScale+ bank, as Vivado sets an OBUF's
-    // OUTBUF (sites.txt): its port's standard, drive and slew, an output's
-    // IO_TYPE, and IOB_TYPE MASTER on either site of a pair.
+    // Each IO buffer of an UltraScale+ bank, as Vivado sets an OBUF's OUTBUF
+    // and an IBUF's INBUF/IBUFCTRL (sites.txt): its port's standard, drive
+    // and slew, IO_TYPE, and IOB_TYPE MASTER on either site of a pair.
     void write_usplus_outputs()
     {
         for (auto &cell : ctx->cells) {
@@ -6142,15 +6142,36 @@ struct FasmBackend
             if (pad->type != id_PAD)
                 continue;
             NetInfo *net = pad->getPort(id_PAD);
-            if (net == nullptr || net->driver.cell == nullptr || net->driver.cell->type != id_IOB_OUTBUF ||
-                net->driver.cell->bel == BelId())
+            if (net == nullptr)
                 continue;
-            BelId bel = net->driver.cell->bel;
-            write_usplus_setting(bel, "DRIVE", std::to_string(int_or_default(pad->attrs, id_DRIVE, 12)));
-            write_usplus_setting(bel, "IOB_TYPE", "MASTER");
-            write_usplus_setting(bel, "IO_TYPE", "OUTPUT");
-            write_usplus_setting(bel, "OSTANDARD", str_or_default(pad->attrs, id_IOSTANDARD, "LVCMOS18"));
-            write_usplus_setting(bel, "SLEW", str_or_default(pad->attrs, id_SLEW, "SLOW"));
+            const std::string std = str_or_default(pad->attrs, id_IOSTANDARD, "LVCMOS18");
+            if (net->driver.cell != nullptr && net->driver.cell->type == id_IOB_OUTBUF &&
+                net->driver.cell->bel != BelId()) {
+                BelId bel = net->driver.cell->bel;
+                const int def_drive = (std == "LVCMOS12") ? 8 : 12;
+                write_usplus_setting(bel, "DRIVE", std::to_string(int_or_default(pad->attrs, id_DRIVE, def_drive)));
+                write_usplus_setting(bel, "IOB_TYPE", "MASTER");
+                write_usplus_setting(bel, "IO_TYPE", "OUTPUT");
+                write_usplus_setting(bel, "OSTANDARD", std);
+                write_usplus_setting(bel, "SLEW", str_or_default(pad->attrs, id_SLEW, "SLOW"));
+            }
+            for (auto &usr : net->users) {
+                if (usr.cell->type != id_IOB_INBUF || usr.cell->bel == BelId())
+                    continue;
+                write_usplus_setting(usr.cell->bel, "IOB_TYPE", "MASTER");
+                write_usplus_setting(usr.cell->bel, "IO_TYPE", "INPUT");
+                write_usplus_setting(usr.cell->bel, "ISTANDARD", std);
+                NetInfo *mid = usr.cell->getPort(id_O);
+                if (mid != nullptr) {
+                    for (auto &cu : mid->users) {
+                        if (cu.cell->type != id_IOB_IBUFCTRL || cu.cell->bel == BelId())
+                            continue;
+                        write_usplus_setting(cu.cell->bel, "IOB_TYPE", "MASTER");
+                        write_usplus_setting(cu.cell->bel, "IO_TYPE", "INPUT");
+                        write_usplus_setting(cu.cell->bel, "ISTANDARD", std);
+                    }
+                }
+            }
         }
     }
 
