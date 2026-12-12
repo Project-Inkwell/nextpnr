@@ -207,7 +207,7 @@ static void log_fmax(Context *ctx, TimingResult &result, bool warn_on_failure)
 
     bool allow_fail = bool_or_default(ctx->settings, ctx->id("timing/allowFail"), false);
 
-    if (result.clock_paths.empty() && result.clock_paths.empty()) {
+    if (result.clock_paths.empty() && result.xclock_paths.empty()) {
         log_info("No Fmax available; no interior timing paths found in design.\n");
         return;
     }
@@ -239,20 +239,9 @@ static void log_fmax(Context *ctx, TimingResult &result, bool warn_on_failure)
     // Clock to clock delays for xpaths
     dict<ClockPair, delay_t> xclock_delays;
     for (auto &report : result.xclock_paths) {
-        // Check if this path has a clock-2-clock delay
-        // clock-2-clock delays are always the first segment in the path
-        // But we walk the entire path anyway.
-        bool has_clock_to_clock = false;
-        delay_t clock_delay = 0;
         for (const auto &seg : report.segments) {
-            if (seg.type == CriticalPath::Segment::Type::CLK_TO_CLK) {
-                has_clock_to_clock = true;
-                clock_delay += seg.delay;
-            }
-        }
-
-        if (has_clock_to_clock) {
-            xclock_delays[report.clock_pair] = clock_delay;
+            if (seg.type == CriticalPath::Segment::Type::CLK_TO_CLK)
+                xclock_delays[report.clock_pair] = seg.delay;
         }
     }
 
@@ -278,31 +267,20 @@ static void log_fmax(Context *ctx, TimingResult &result, bool warn_on_failure)
                 path_delay += segment.delay;
             }
 
-            // Compensate path delay for clock-to-clock delay. If the
-            // result is negative then only the latter matters. Otherwise
-            // the compensated path delay is taken.
-            auto clock_delay = xclock_delays.at(report.clock_pair);
-
+            bool same_edge = report.clock_pair.start.edge == report.clock_pair.end.edge;
             float fmax = std::numeric_limits<float>::infinity();
-            if (path_delay < 0) {
-                fmax = 1e3f / ctx->getDelayNS(clock_delay);
-            } else if (path_delay > 0) {
-                fmax = 1e3f / ctx->getDelayNS(path_delay);
-            }
+            if (path_delay > 0)
+                fmax = (same_edge ? 1000.0f : 500.0f) / ctx->getDelayNS(path_delay);
 
-            // Both clocks are related so they should have the same
-            // frequency. However, they may get different constraints from
-            // user input. In case of only one constraint preset take it,
-            // otherwise get the worst case (min.)
-            float target;
-            auto &clock_fmax = result.clock_fmax;
-            if (clock_fmax.count(clock_a) && !clock_fmax.count(clock_b)) {
-                target = clock_fmax.at(clock_a).constraint;
-            } else if (!clock_fmax.count(clock_a) && clock_fmax.count(clock_b)) {
-                target = clock_fmax.at(clock_b).constraint;
-            } else {
-                target = std::min(clock_fmax.at(clock_a).constraint, clock_fmax.at(clock_b).constraint);
+            // Either clock may lack interior paths and thus a clock_fmax entry.
+            float target = 0;
+            for (auto clock : {clock_a, clock_b}) {
+                auto &constraint = ctx->nets.at(clock)->clkconstr;
+                if (constraint)
+                    target = std::max(target, 1000.0f / ctx->getDelayNS(constraint->period.minDelay()));
             }
+            if (target == 0)
+                target = ctx->setting<float>("target_freq") / 1e6;
 
             bool passed = target < fmax;
 
@@ -328,12 +306,8 @@ static void log_fmax(Context *ctx, TimingResult &result, bool warn_on_failure)
             auto ev_a = clock_event_name(ctx, pair.first.start, max_width_xca);
             auto ev_b = clock_event_name(ctx, pair.first.end, max_width_xcb);
 
-            delay_t delay = pair.second;
-            if (pair.first.start.edge != pair.first.end.edge) {
-                delay /= 2;
-            }
-
-            log_info("Clock to clock delay %s -> %s: %0.02f ns\n", ev_a.c_str(), ev_b.c_str(), ctx->getDelayNS(delay));
+            log_info("Clock to clock delay %s -> %s: %0.02f ns\n", ev_a.c_str(), ev_b.c_str(),
+                     ctx->getDelayNS(pair.second));
         }
 
         log_break();

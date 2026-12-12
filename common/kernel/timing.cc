@@ -417,7 +417,11 @@ void TimingAnalyser::identify_related_domains()
                     }
 
                     // Recurse
-                    find_net_drivers(pi.net, net_trace, drivers, delay_acc + delay.maxDelay());
+                    delay_t upstream = delay_acc + delay.maxDelay();
+                    if (with_clock_skew && cell->bel != BelId() && pi.net->driver.cell &&
+                        pi.net->driver.cell->bel != BelId())
+                        upstream += ctx->getNetinfoRouteDelay(pi.net, PortRef{ni->driver.cell, pi.name});
+                    find_net_drivers(pi.net, net_trace, drivers, upstream);
                     didGoUpstream = true;
                 }
 
@@ -503,9 +507,9 @@ void TimingAnalyser::identify_related_domains()
                 continue;
             }
 
-            // Compute delay from c1 to c2 and store it
+            // This offset is added to the data arrival time relative to the capture clock.
             auto driver = *common_drivers.begin();
-            auto delay = c2.second.at(driver) - c1.second.at(driver);
+            auto delay = c1.second.at(driver) - c2.second.at(driver);
             clock_delays[std::make_pair(c1.first, c2.first)] = delay;
         }
     }
@@ -1036,15 +1040,13 @@ CriticalPath TimingAnalyser::build_critical_path_report(domain_id_t domain_pair,
 
     if (related_clock) {
         delay_t clock_delay = clock_delays.at(clock_pair);
-        if (!is_zero_delay(clock_delay)) {
-            CriticalPath::Segment seg_c2c;
-            seg_c2c.type = CriticalPath::Segment::Type::CLK_TO_CLK;
-            seg_c2c.delay = clock_delay;
-            seg_c2c.from = std::make_pair(sp_cell->name, sp_clk_info.clock_port);
-            seg_c2c.to = std::make_pair(ep_cell->name, ep_clk_info.clock_port);
-            seg_c2c.net = IdString();
-            report.segments.push_back(seg_c2c);
-        }
+        CriticalPath::Segment seg_c2c;
+        seg_c2c.type = CriticalPath::Segment::Type::CLK_TO_CLK;
+        seg_c2c.delay = clock_delay;
+        seg_c2c.from = std::make_pair(sp_cell->name, sp_clk_info.clock_port);
+        seg_c2c.to = std::make_pair(ep_cell->name, ep_clk_info.clock_port);
+        seg_c2c.net = IdString();
+        report.segments.push_back(seg_c2c);
     }
 
     if (with_clock_skew && register_start && register_end && (same_clock || related_clock)) {
