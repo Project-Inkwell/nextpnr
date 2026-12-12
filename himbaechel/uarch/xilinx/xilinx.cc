@@ -1775,6 +1775,19 @@ void XilinxImpl::name_clocks_after_ports()
                  entry.second.c_str(ctx));
 }
 
+TimingPortClass XilinxImpl::getPortTimingClass(const CellInfo *cell, IdString port, int &clockInfoCount) const
+{
+    if (cell->type == id_BUFCE_BUFCE && cell->timing_index != -1) {
+        clockInfoCount = 0;
+        // Trace the gated clock back to I while timing CE against I.
+        if (port == id_I)
+            return TMG_COMB_INPUT;
+        if (port == id_CE && str_or_default(cell->params, id_CE_TYPE, "SYNC") == "ASYNC")
+            return TMG_IGNORE;
+    }
+    return ctx->get_port_timing_class_default(cell, port, clockInfoCount);
+}
+
 bool XilinxImpl::getCellDelay(const CellInfo *cell, IdString fromPort, IdString toPort, DelayQuad &delay) const
 {
     // A 5LUT and a 6LUT in one position share pins A1-A5, and fixup_routing connects both cells to every net on them, so a
@@ -2000,6 +2013,8 @@ bool XilinxImpl::bram_clock_on_falling_edge(const CellInfo *cell, IdString clock
 
 bool XilinxImpl::clock_on_falling_edge(const CellInfo *cell, IdString clock_port) const
 {
+    if (cell->type.in(id_BUFCE_BUFCE, id_BUFGCE_DIV_BUFGCE_DIV))
+        return cell_param_is_one(cell, "IS_I_INVERTED");
     const bool is_ff = cell->type == id_SLICE_FFX;
     if (is_ff) {
         const bool clock_is_ck = clock_port == id_CK;

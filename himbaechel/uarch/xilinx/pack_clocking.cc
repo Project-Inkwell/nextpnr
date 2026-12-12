@@ -1112,8 +1112,13 @@ void XilinxPacker::generate_constraints()
             if (ci->type == id_BUFGCTRL) {
                 copy_constraint(ci, id_I0, id_O, 1);
                 copy_constraint(ci, id_I1, id_O, 1);
-            } else if (ci->type.in(id_BUFHCE_BUFHCE, id_BUFIO_BUFIO, id_BUFMRCE)) {
+            } else if (ci->type.in(id_BUFCE_BUFCE, id_BUFHCE_BUFHCE, id_BUFIO_BUFIO, id_BUFMRCE)) {
                 copy_constraint(ci, id_I, id_O, 1);
+            } else if (ci->type == id_BUFGCE_DIV_BUFGCE_DIV) {
+                int divide = int_or_default(ci->params, ctx->id("BUFGCE_DIVIDE"), 1);
+                if (divide < 1 || divide > 8)
+                    log_error("BUFGCE_DIV '%s': BUFGCE_DIVIDE must be 1..8\n", ci->name.c_str(ctx));
+                copy_constraint(ci, id_I, id_O, 1.0 / divide);
             } else if (ci->type == id_BUFR_BUFR) {
                 std::string div = str_or_default(ci->params, ctx->id("BUFR_DIVIDE"), "BYPASS");
                 double ratio = 1.0;

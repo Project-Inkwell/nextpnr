@@ -35,6 +35,11 @@ from himbaechel_dbgen.chip import ClockEdge, TimingValue
 LUT = ("LUT6", "SLICEL/A6LUT")
 RAM = ("RAMD64E", "SLICEM/A6LUT")
 SRL = ("SRLC32E", "SLICEM/A6LUT")
+CLOCK_BUFFERS = {
+    "BUFCE_BUFCE": ("BUFGCE", "BUFGCE/BUFCE"),
+    "BUFGCE_DIV_BUFGCE_DIV": ("BUFGCE_DIV", "BUFGCE_DIV/BUFGCE_DIV"),
+    "BUFGCTRL": ("BUFGCTRL", "BUFGCTRL/BUFGCTRL"),
+}
 CELLS = {
     "SLICE_LUTX": ([LUT, RAM, SRL], False),
     "X_LUT_AS_DRAM": ([LUT, RAM], True),
@@ -108,7 +113,7 @@ def span(check):
 class TimingDir:
     def __init__(self, path, timing):
         self.timing = timing
-        self.grades = sorted(os.listdir(path))
+        self.grades = sorted(entry.name for entry in os.scandir(path) if entry.is_dir())
         self.delays = defaultdict(dict)  # a way into, out of or within a site -> {grade: quad}
         self.cells = defaultdict(dict)  # (cell type, "<site type>/<bel>") -> {grade: SDF entries}
         self.pips = defaultdict(lambda: defaultdict(dict))  # tile type -> (src, dst) -> {grade: quad}
@@ -239,6 +244,16 @@ class TimingDir:
         """Every grade's cell variants; an arc the directory lacks takes
         `fallback`'s for its variant (X-Ray's SDF entries)."""
         for g in self.grades:
+            for variant, source in CLOCK_BUFFERS.items():
+                entries = self.cells.get(source, {}).get(g)
+                if not entries:
+                    continue
+                cell = self.timing.add_cell_variant(g, variant)
+                self.arcs(cell, [entry for entry in entries if isinstance(entry, parse_sdf.SetupHoldCheck)])
+                if variant == "BUFCE_BUFCE":
+                    for entry in entries:
+                        if isinstance(entry, parse_sdf.IOPath) and entry.from_pin == ["posedge", "I"]:
+                            cell.add_comb_arc("I", "O", value(corners(entry)))
             for variant, (sources, clocked) in CELLS.items():
                 cell = self.timing.add_cell_variant(g, variant)
                 entries = [e for source in sources for e in self.cells.get(source, {}).get(g, [])]
