@@ -1990,17 +1990,42 @@ void XC7Packer::pack_cfg()
     cfg_rules[id_USR_ACCESSE2].new_type = id_USR_ACCESS_USR_ACCESS;
     generic_xform(cfg_rules);
 
-    // UltraScale+'s STARTUP: a pin a constant drives Vivado leaves
-    // unconnected (its <pin>_ACTIVE FALSE, whichever the constant), and so
-    // does this, rather than route a constant to the configuration block.
+    // UltraScale+'s ICAPE3: two bels in CONFIG_SITE, ICAP_TOP (default,
+    // selected by CTL0[30]=0) and ICAP_BOT.
+    const IdString id_ICAPE3 = ctx->id("ICAPE3");
+    const IdString id_ICAP_TOP = ctx->id("ICAP_TOP");
+    const IdString id_ICAP_BOT = ctx->id("ICAP_BOT");
+    for (auto &cell : ctx->cells) {
+        CellInfo *ci = cell.second.get();
+        if (ci->type != id_ICAPE3)
+            continue;
+        bool use_bot = ci->attrs.count(id_BEL) && boost::contains(ci->attrs.at(id_BEL).as_string(), "ICAP_BOT");
+        dict<IdString, XFormRule> icap_rule;
+        icap_rule[id_ICAPE3].new_type = use_bot ? id_ICAP_BOT : id_ICAP_TOP;
+        xform_cell(icap_rule, ci);
+    }
+
+    // UltraScale+'s STARTUP: disconnect constant inputs tied to their inactive
+    // default rather than routing constants to the configuration block, but keep
+    // GND on active-low tristate pins (*TS) so tied-0 output enables actually
+    // drive CCLK/FCS_B/D[3:0] (undriven IMUX pins default to VCC = tristated).
     for (auto &cell : ctx->cells) {
         CellInfo *ci = cell.second.get();
         if (ci->type != ctx->id("STARTUP"))
             continue;
         std::vector<IdString> tied;
-        for (auto &port : ci->ports)
-            if (port.second.type == PORT_IN && port.second.net != nullptr && port.second.net->constant_value != IdString())
-                tied.push_back(port.first);
+        for (auto &port : ci->ports) {
+            if (port.second.type != PORT_IN || port.second.net == nullptr ||
+                port.second.net->constant_value == IdString())
+                continue;
+            const std::string pname = port.first.str(ctx);
+            const bool is_active_low_ts =
+                    (pname == "USRCCLKTS" || pname == "FCSBTS" || pname == "USRDONETS" ||
+                     boost::starts_with(pname, "DTS"));
+            if (is_active_low_ts && port.second.net->constant_value == id_GND)
+                continue;
+            tied.push_back(port.first);
+        }
         for (auto port : tied)
             ci->disconnectPort(port);
     }
@@ -2043,7 +2068,8 @@ void XC7Packer::pack_cfg()
         // that binding exists to prevent.
         bool is_single_site_config_primitive =
                 ci->type.in(id_DCIRESET_DCIRESET, id_DNA_PORT_DNA_PORT, id_EFUSE_USR_EFUSE_USR, id_ICAP_ICAP,
-                            id_FRAME_ECC_FRAME_ECC, id_STARTUP_STARTUP, id_USR_ACCESS_USR_ACCESS);
+                            id_FRAME_ECC_FRAME_ECC, id_STARTUP_STARTUP, id_USR_ACCESS_USR_ACCESS, id_ICAP_TOP,
+                            id_ICAP_BOT);
         if (is_single_site_config_primitive)
             preplace_unique(ci);
     }
@@ -2241,19 +2267,17 @@ void XC7Packer::pack_gt()
                     ci->disconnectPort(id_IB);
             }
         }
-        // A channel's GTREFCLK0 reaches only the quad's IBUFDS0, GTREFCLK1 only
+        // A channel's GTREFCLK0 (or common's GTREFCLK00/GTREFCLK01) reaches
+        // only the quad's IBUFDS0, GTREFCLK1 (or GTREFCLK10/GTREFCLK11) only
         // its IBUFDS1. A reference clock on the other one goes to the other pin,
-        // the CPLL's select left as the design gives it: Vivado places the PCIe
+        // the PLL's select left as the design gives it: Vivado places the PCIe
         // core's GTREFCLK0 on the bel's GTREFCLK1 so, and that link trains.
         {
             const IdString id_ch = ctx->id("GTYE4_CHANNEL_GTYE4_CHANNEL");
-            const IdString id_r0 = ctx->id("GTREFCLK0"), id_r1 = ctx->id("GTREFCLK1");
+            const IdString id_cm = ctx->id("GTYE4_COMMON_GTYE4_COMMON");
             const IdString id_b0 = ctx->id("IBUFDS0_GTYE4"), id_b1 = ctx->id("IBUFDS1_GTYE4");
-            for (auto &cell : ctx->cells) {
-                CellInfo *ci = cell.second.get();
-                if (ci->type != id_ch)
-                    continue;
-                for (auto [from, to, other] : {std::make_tuple(id_r0, id_r1, id_b1), std::make_tuple(id_r1, id_r0, id_b0)}) {
+            auto swap_refclk_pair = [&](CellInfo *ci, IdString r0, IdString r1) {
+                for (auto [from, to, other] : {std::make_tuple(r0, r1, id_b1), std::make_tuple(r1, r0, id_b0)}) {
                     NetInfo *net = ci->getPort(from);
                     const bool driven_by_the_other_buffer =
                             net != nullptr && net->driver.cell != nullptr && net->driver.cell->type == other;
@@ -2273,6 +2297,15 @@ void XC7Packer::pack_gt()
                         ci->addInput(to);
                     ci->connectPort(to, net);
                     break;
+                }
+            };
+            for (auto &cell : ctx->cells) {
+                CellInfo *ci = cell.second.get();
+                if (ci->type == id_ch) {
+                    swap_refclk_pair(ci, ctx->id("GTREFCLK0"), ctx->id("GTREFCLK1"));
+                } else if (ci->type == id_cm) {
+                    swap_refclk_pair(ci, ctx->id("GTREFCLK00"), ctx->id("GTREFCLK10"));
+                    swap_refclk_pair(ci, ctx->id("GTREFCLK01"), ctx->id("GTREFCLK11"));
                 }
             }
         }

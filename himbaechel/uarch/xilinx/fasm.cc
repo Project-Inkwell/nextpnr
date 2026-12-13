@@ -6213,7 +6213,7 @@ struct FasmBackend
             } else if (ci->type == id_PLL_PLL_TOP) {
                 const std::string element = usplus_element(ci->bel);
                 const std::string site_prefix = element.substr(0, element.rfind('.'));
-                const int mult = int_or_default(ci->params, ctx->id("CLKFBOUT_MULT"), 8);
+                const int mult = int_or_default(ci->params, ctx->id("CLKFBOUT_MULT"), 5);
                 const int div0 = int_or_default(ci->params, ctx->id("CLKOUT0_DIVIDE"), 1);
                 out << site_prefix << ".PLLE4_BASE.CLKFBOUT_MULT." << mult << std::endl;
                 out << site_prefix << ".PLLE4_BASE.CLKOUT0_DIVIDE." << div0 << std::endl;
@@ -6228,17 +6228,26 @@ struct FasmBackend
                         return usplus_real(it->second.as_string());
                     return std::to_string(it->second.as_int64()) + ".0";
                 };
-                out << site_prefix << ".MMCME4_BASE.CLKFBOUT_MULT_F." << real_param("CLKFBOUT_MULT_F", "8.0")
+                out << site_prefix << ".MMCME4_BASE.CLKFBOUT_MULT_F." << real_param("CLKFBOUT_MULT_F", "5.0")
                     << std::endl;
-                out << site_prefix << ".MMCME4_BASE.CLKOUT0_DIVIDE_F." << real_param("CLKOUT0_DIVIDE_F", "8.0")
+                out << site_prefix << ".MMCME4_BASE.CLKOUT0_DIVIDE_F." << real_param("CLKOUT0_DIVIDE_F", "1.0")
                     << std::endl;
             } else if (ci->type == ctx->id("STARTUP")) {
                 write_usplus_setting(ci->bel, "PROG_USR", "FALSE");
                 for (auto &pin : startup_pins) {
-                    const NetInfo *net = ci->getPort(ctx->id(pin.first));
-                    bool driven = net != nullptr && net->driver.cell != nullptr && !usplus_constant(net);
+                    auto pit = ci->ports.find(ctx->id(pin.first));
+                    const NetInfo *net = (pit != ci->ports.end()) ? pit->second.net : nullptr;
+                    bool driven = false;
+                    if (net != nullptr) {
+                        if (pit->second.type == PORT_OUT)
+                            driven = !net->users.empty();
+                        else
+                            driven = net->driver.cell != nullptr && !usplus_constant(net);
+                    }
                     write_usplus_setting(ci->bel, pin.second + "_ACTIVE", driven ? "TRUE" : "FALSE");
                 }
+            } else if (ci->type == ctx->id("ICAP_TOP") || ci->type == ctx->id("ICAP_BOT")) {
+                write_usplus_setting(ci->bel, "USED", "USED");
             } else if (ci->type.str(ctx) == "GTYE4_CHANNEL_GTYE4_CHANNEL" ||
                        ci->type.str(ctx) == "GTYE4_COMMON_GTYE4_COMMON" ||
                        ci->type.str(ctx) == "PCIE40E4_PCIE40E4" || ci->type.str(ctx) == "IBUFDS0_GTYE4" ||
