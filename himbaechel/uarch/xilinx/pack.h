@@ -162,7 +162,8 @@ struct XilinxPacker
     CellInfo *create_iobuf(CellInfo *npnr_io, IdString &top_port);
 
     // Clocking
-    BelId find_bel_with_short_route(WireId source, IdString beltype, IdString belpin);
+    BelId find_bel_with_short_route(WireId source, IdString beltype, IdString belpin,
+                                    std::function<bool(BelId)> filter = nullptr);
     bool try_preplace(CellInfo *cell, IdString port);
     void preplace_unique(CellInfo *cell);
     void generate_constraints();

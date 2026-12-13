@@ -171,6 +171,7 @@ struct XilinxImpl : HimbaechelAPI
     Loc getClusterOffset(const CellInfo *cell) const override;
     BelId bram_cascade_next(BelId bel) const;
     BelId carry8_next(BelId bel) const;
+    BelId dsp48e2_next(BelId alu_bel) const;
 
     // Pips
     // Lazily-built copy of fasm.cc's pseudo-pip table, so is_pip_unavail can

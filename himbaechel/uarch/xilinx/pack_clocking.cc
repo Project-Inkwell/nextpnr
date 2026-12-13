@@ -37,7 +37,8 @@
 
 NEXTPNR_NAMESPACE_BEGIN
 
-BelId XilinxPacker::find_bel_with_short_route(WireId source, IdString beltype, IdString belpin)
+BelId XilinxPacker::find_bel_with_short_route(WireId source, IdString beltype, IdString belpin,
+                                              std::function<bool(BelId)> filter)
 {
     if (source == WireId())
         return BelId();
@@ -49,7 +50,8 @@ BelId XilinxPacker::find_bel_with_short_route(WireId source, IdString beltype, I
         WireId cursor = visit.front();
         visit.pop();
         for (auto bp : ctx->getWireBelPins(cursor))
-            if (bp.pin == belpin && ctx->getBelType(bp.bel) == beltype && ctx->checkBelAvail(bp.bel))
+            if (bp.pin == belpin && ctx->getBelType(bp.bel) == beltype && ctx->checkBelAvail(bp.bel) &&
+                (!filter || filter(bp.bel)))
                 return bp.bel;
         for (auto pip : ctx->getPipsDownhill(cursor)) {
             WireId dst = ctx->getPipDstWire(pip);
@@ -91,7 +93,74 @@ bool XilinxPacker::try_preplace(CellInfo *cell, IdString port)
     WireId drv_wire = ctx->getBelPinWire(drv_bel, n->driver.port);
     if (drv_wire == WireId())
         return false;
-    BelId tgt = find_bel_with_short_route(drv_wire, cell->type, port);
+    // On UltraScale+ CMT_L, BUFGCTRL_X0Yk shares its I0/I1 input wires
+    // (CLK_BUFGCE_*_CLK_IN) with BUFGCE_X0Y(3k) and BUFGCE_X0Y(3k+1).
+    // Reject candidate bels whose shared CLK_BUFGCE_*_CLK_IN wire is already
+    // claimed by a placed buffer driven by a different net.
+    auto shared_clk_in = [&](BelId bel, IdString pin) -> WireId {
+        WireId w = ctx->getBelPinWire(bel, pin);
+        if (w == WireId())
+            return WireId();
+        pool<WireId> seen{w};
+        std::vector<WireId> fr{w};
+        for (int d = 0; d < 4; d++) {
+            std::vector<WireId> nxt;
+            for (WireId cur : fr) {
+                std::string wn = ctx->nameOfWire(cur);
+                if (wn.find("CLK_BUFGCE_") != std::string::npos && wn.find("_CLK_IN") != std::string::npos)
+                    return cur;
+                for (PipId p : ctx->getPipsUphill(cur)) {
+                    WireId s = ctx->getPipSrcWire(p);
+                    if (seen.insert(s).second)
+                        nxt.push_back(s);
+                }
+            }
+            fr = std::move(nxt);
+        }
+        return WireId();
+    };
+    auto clk_in_free = [&](BelId cand) -> bool {
+        if (!cell->type.in(id_BUFCE_BUFCE, id_BUFGCTRL))
+            return true;
+        if (ctx->get_tile_type(cand.tile).str(ctx) != "CMT_L")
+            return true;
+        std::vector<std::pair<WireId, NetInfo *>> need;
+        if (cell->type == id_BUFCE_BUFCE) {
+            WireId w = shared_clk_in(cand, id_I);
+            if (w != WireId())
+                need.emplace_back(w, cell->getPort(id_I));
+        } else {
+            for (IdString p : {id_I0, id_I1}) {
+                NetInfo *pn = cell->getPort(p);
+                if (pn != nullptr) {
+                    WireId w = shared_clk_in(cand, p);
+                    if (w != WireId())
+                        need.emplace_back(w, pn);
+                }
+            }
+        }
+        if (need.empty())
+            return true;
+        Loc cloc = ctx->getBelLocation(cand);
+        for (BelId other : ctx->getBelsByTile(cloc.x, cloc.y)) {
+            CellInfo *oci = ctx->getBoundBelCell(other);
+            if (oci == nullptr || !oci->type.in(id_BUFCE_BUFCE, id_BUFGCTRL))
+                continue;
+            std::vector<IdString> opins = (oci->type == id_BUFCE_BUFCE) ? std::vector<IdString>{id_I}
+                                                                        : std::vector<IdString>{id_I0, id_I1};
+            for (IdString op : opins) {
+                NetInfo *on = oci->getPort(op);
+                if (on == nullptr)
+                    continue;
+                WireId ow = shared_clk_in(other, op);
+                for (auto &[nw, nn] : need)
+                    if (ow == nw && on != nn)
+                        return false;
+            }
+        }
+        return true;
+    };
+    BelId tgt = find_bel_with_short_route(drv_wire, cell->type, port, clk_in_free);
     if (tgt != BelId()) {
         ctx->bindBel(tgt, cell, STRENGTH_LOCKED);
         log_info("    Constrained %s '%s' to bel '%s' based on dedicated routing\n", cell->type.c_str(ctx),
@@ -471,6 +540,83 @@ void XC7Packer::preplace_clocking()
     if (a_clocking_cell_has_a_loc)
         uarch->apply_loc_constraints(clocking_types);
     bool did_something = false;
+    // On UltraScale+, if an MMCM/PLL is driven by an unplaced BUFGCE (e.g. from STARTUPE3.CFGMCLK),
+    // preplace that BUFGCE in a CMT_L tile that has a free MMCM/PLL and can reach fabric clock leaves,
+    // so the loop below co-places the MMCM/PLL and all its downstream BUFGCE/BUFGCTRLs in the same CMT_L.
+    for (auto &cell : ctx->cells) {
+        CellInfo *ci = cell.second.get();
+        if (!ci->type.in(id_MMCM_MMCM_TOP, id_PLL_PLL_TOP) || ci->bel != BelId() || ci->attrs.count(id_BEL))
+            continue;
+        NetInfo *in = ci->getPort(ci->type == id_PLL_PLL_TOP ? ctx->id("CLKIN") : id_CLKIN1);
+        if (in == nullptr || in->driver.cell == nullptr)
+            continue;
+        CellInfo *drv = in->driver.cell;
+        if (drv->type != id_BUFCE_BUFCE || drv->bel != BelId() || drv->attrs.count(id_BEL))
+            continue;
+        // Pick the closest CMT_L BUFGCE to drv's upstream source (e.g., STARTUPE3) whose input is
+        // reachable from general routing (CLK_INT*) and whose output reaches the MMCM/PLL.
+        int target_y = -1;
+        NetInfo *up_net = drv->getPort(id_I);
+        if (up_net != nullptr && up_net->driver.cell != nullptr) {
+            if (up_net->driver.cell->bel != BelId()) {
+                target_y = ctx->getBelLocation(up_net->driver.cell->bel).y;
+            } else {
+                for (BelId ub : ctx->getBels()) {
+                    if (ctx->getBelType(ub) == up_net->driver.cell->type) {
+                        target_y = ctx->getBelLocation(ub).y;
+                        break;
+                    }
+                }
+            }
+        }
+        auto has_fabric_in = [&](BelId bel) {
+            WireId w = ctx->getBelPinWire(bel, id_I);
+            if (w == WireId())
+                return false;
+            pool<WireId> seen{w};
+            std::vector<WireId> fr{w};
+            for (int d = 0; d < 6; d++) {
+                std::vector<WireId> nxt;
+                for (WireId cur : fr) {
+                    if (boost::contains(ctx->nameOfWire(cur), "CLK_INT"))
+                        return true;
+                    for (PipId p : ctx->getPipsUphill(cur)) {
+                        if (!ctx->checkPipAvail(p))
+                            continue;
+                        WireId s = ctx->getPipSrcWire(p);
+                        if (seen.insert(s).second)
+                            nxt.push_back(s);
+                    }
+                }
+                fr = std::move(nxt);
+            }
+            return false;
+        };
+        BelId best;
+        int best_dist = INT_MAX;
+        IdString pin = (ci->type == id_PLL_PLL_TOP) ? ctx->id("CLKIN") : id_CLKIN1;
+        for (BelId bel : ctx->getBels()) {
+            if (ctx->getBelType(bel) != id_BUFCE_BUFCE || !ctx->checkBelAvail(bel))
+                continue;
+            if (ctx->get_tile_type(bel.tile).str(ctx) != "CMT_L")
+                continue;
+            if (!uarch->bufce_can_reach_leaf(bel) || !has_fabric_in(bel))
+                continue;
+            WireId w = ctx->getBelPinWire(bel, id_O);
+            if (find_bel_with_short_route(w, ci->type, pin) == BelId())
+                continue;
+            int dist = (target_y >= 0) ? std::abs(ctx->getBelLocation(bel).y - target_y) : 0;
+            if (dist < best_dist) {
+                best = bel;
+                best_dist = dist;
+            }
+        }
+        if (best != BelId()) {
+            ctx->bindBel(best, drv, STRENGTH_LOCKED);
+            log_info("    Constrained %s '%s' to bel '%s' to co-place with %s '%s'\n", drv->type.c_str(ctx),
+                     ctx->nameOf(drv), ctx->nameOfBel(best), ci->type.c_str(ctx), ctx->nameOf(ci));
+        }
+    }
     do {
         did_something = false;
         for (auto &cell : ctx->cells) {
@@ -789,14 +935,23 @@ void XilinxImpl::route_clocks()
 {
     log_info("Routing global clocks...\n");
     // Special pass for faster routing of global clock psuedo-net.
-    // A BUFG_GT drives one fixed clock track, a fabric buffer may take any.
-    // The fixed ones go first, so a free one cannot take a track they need.
+    // A BUFG_GT drives one fixed clock track, and a BUFGCE drives one fixed
+    // CLK_CMT_MUX_16_ENC track, whereas a BUFGCTRL/BUFGCE_DIV may take any.
+    // Route fixed-track buffers first so flexible buffers cannot steal their sole track.
     std::vector<NetInfo *> order;
     for (auto &net : ctx->nets)
         order.push_back(net.second.get());
-    std::stable_partition(order.begin(), order.end(), [&](NetInfo *ni) {
-        return ni->driver.cell && ni->driver.cell->type.str(ctx) == "BUFG_GT_BUFG_GT";
-    });
+    auto clk_prio = [&](const NetInfo *ni) -> int {
+        if (!ni->driver.cell)
+            return 3;
+        if (ni->driver.cell->type.str(ctx) == "BUFG_GT_BUFG_GT")
+            return 0;
+        if (ni->driver.cell->type == id_BUFCE_BUFCE)
+            return 1;
+        return 2;
+    };
+    std::stable_sort(order.begin(), order.end(),
+                     [&](const NetInfo *a, const NetInfo *b) { return clk_prio(a) < clk_prio(b); });
     for (NetInfo *clk_net : order) {
         if (!clk_net->driver.cell)
             continue;
@@ -817,9 +972,16 @@ void XilinxImpl::route_clocks()
             is_global = true;
         else if (clk_net->driver.cell->type.in(id_PLLE2_ADV_PLLE2_ADV, id_MMCME2_ADV_MMCME2_ADV, id_PLL_PLL_TOP,
                                                id_MMCM_MMCM_TOP) &&
-                 clk_net->users.entries() == 1 &&
-                 ((*clk_net->users.begin()).cell->type.in(id_BUFGCTRL, id_BUFCE_BUFCE, id_BUFGCE_DIV_BUFGCE_DIV)))
-            is_global = true;
+                 !clk_net->users.empty()) {
+            bool all_bufg = true;
+            for (auto &u : clk_net->users)
+                if (!u.cell->type.in(id_BUFGCTRL, id_BUFCE_BUFCE, id_BUFGCE_DIV_BUFGCE_DIV)) {
+                    all_bufg = false;
+                    break;
+                }
+            if (all_bufg)
+                is_global = true;
+        }
         else if (clk_net->users.entries() == 1 &&
                  (*clk_net->users.begin())
                          .cell->type.in(id_PLLE2_ADV_PLLE2_ADV, id_MMCME2_ADV_MMCME2_ADV, id_PLL_PLL_TOP,
@@ -1116,6 +1278,9 @@ void XilinxPacker::generate_constraints()
                 copy_constraint(ci, id_I1, id_O, 1);
             } else if (ci->type == id_IOB_INBUF) {
                 copy_constraint(ci, id_PAD, id_O);
+            } else if (ci->type == id_IOB_DIFFINBUF) {
+                copy_constraint(ci, ctx->id("DIFF_IN_P"), id_O);
+                copy_constraint(ci, ctx->id("DIFF_IN_N"), id_O);
             } else if (ci->type.in(id_IOB_IBUFCTRL, id_BUFCE_BUFCE, id_BUFHCE_BUFHCE, id_BUFIO_BUFIO, id_BUFMRCE)) {
                 copy_constraint(ci, id_I, id_O, 1);
             } else if (ci->type == id_BUFGCE_DIV_BUFGCE_DIV) {
@@ -1142,21 +1307,27 @@ void XilinxPacker::generate_constraints()
             } else if (ci->type.in(id_PLL_PLL_TOP, id_MMCM_MMCM_TOP)) {
                 bool mmcm = ci->type == id_MMCM_MMCM_TOP;
                 double mult = float_or_default(ci, mmcm ? id_CLKFBOUT_MULT_F : id_CLKFBOUT_MULT, 5);
-                double div = float_or_default(ci, ctx->id(mmcm ? "CLKOUT0_DIVIDE_F" : "CLKOUT0_DIVIDE"), 1);
-                if (!std::isfinite(mult) || !std::isfinite(div) || mult <= 0 || div <= 0 ||
-                    int_or_default(ci->params, id_DIVCLK_DIVIDE, 1) != 1 ||
-                    float_or_default(ci, ctx->id("CLKFBOUT_PHASE"), 0) != 0 ||
-                    float_or_default(ci, ctx->id("CLKOUT0_PHASE"), 0) != 0 ||
-                    float_or_default(ci, ctx->id("CLKOUT0_DUTY_CYCLE"), 0.5) != 0.5)
-                    log_error("%s '%s' requires positive ratios, DIVCLK_DIVIDE=1, zero phase and 50%% duty cycle\n",
-                              ctx->nameOf(ci->type), ctx->nameOf(ci));
-                for (auto &port : ci->ports) {
-                    if (port.second.net && !port.second.net->users.empty() && port.second.type == PORT_OUT &&
-                        boost::starts_with(port.first.str(ctx), "CLKOUT") && port.first != ctx->id("CLKOUT0"))
-                        log_error("%s '%s': unsupported clock output %s\n", ctx->nameOf(ci->type), ctx->nameOf(ci),
-                                  ctx->nameOf(port.first));
+                int divclk = int_or_default(ci->params, id_DIVCLK_DIVIDE, 1);
+                if (!std::isfinite(mult) || mult <= 0 || divclk < 1 || divclk > (mmcm ? 106 : 15))
+                    log_error("%s '%s': invalid CLKFBOUT_MULT (%.4g) or DIVCLK_DIVIDE (%d)\n",
+                              ctx->nameOf(ci->type), ctx->nameOf(ci), mult, divclk);
+                IdString clkin = mmcm ? id_CLKIN1 : id_CLKIN;
+                const int max_out = mmcm ? 6 : 1;
+                for (int i = 0; i <= max_out; i++) {
+                    IdString port = ctx->idf("CLKOUT%d", i);
+                    IdString dparam = ctx->idf("CLKOUT%d_DIVIDE%s", i, (mmcm && i == 0) ? "_F" : "");
+                    double div = float_or_default(ci, dparam, 1.0);
+                    if (!std::isfinite(div) || div <= 0)
+                        log_error("%s '%s': invalid %s (%.4g)\n", ctx->nameOf(ci->type), ctx->nameOf(ci),
+                                  dparam.c_str(ctx), div);
+                    if (ci->getPort(port) != nullptr)
+                        copy_constraint(ci, clkin, port, mult / (divclk * div));
+                    if (i <= (mmcm ? 3 : 1)) {
+                        IdString portb = ctx->idf("CLKOUT%dB", i);
+                        if (ci->getPort(portb) != nullptr)
+                            copy_constraint(ci, clkin, portb, mult / (divclk * div));
+                    }
                 }
-                copy_constraint(ci, mmcm ? id_CLKIN1 : id_CLKIN, ctx->id("CLKOUT0"), mult / div);
             } else if (ci->type.in(id_MMCME2_ADV_MMCME2_ADV, id_PLLE2_ADV_PLLE2_ADV)) {
                 delay_t period_in;
                 if (!get_period(ci, id_CLKIN1, period_in))

@@ -199,9 +199,6 @@ void XC7Packer::decompose_iob(CellInfo *xil_iob, bool is_hr, const std::string &
 
         std::string tile = ctx->get_tile_type(site.tile).str(ctx);
         if (is_xcup_io_tile(tile)) {
-            if (is_se_iobuf)
-                log_error("%s '%s': bidirectional IOBUF on an UltraScale+ bank is not packed yet\n",
-                          xil_iob->type.c_str(ctx), ctx->nameOf(xil_iob));
             NetInfo *mid = ctx->createNet(int_name(xil_iob->name, "INBUF_O", true));
             CellInfo *inbuf = create_cell(id_INBUF, int_name(xil_iob->name, "INBUF", true));
             inbuf->type = id_IOB_INBUF;
@@ -277,6 +274,83 @@ void XC7Packer::decompose_iob(CellInfo *xil_iob, bool is_hr, const std::string &
         NetInfo *top_out = xil_iob->getPort(id_O);
         xil_iob->disconnectPort(id_O);
 
+        if (is_xcup_io_tile(tile_p)) {
+            auto site_n = pad_site(pad_n_net);
+            // Locate the pair's DIFFINBUF BEL by tracing PAD_P -> PADOUT -> PAD_RES -> DIFF_IN_P.
+            auto find_diffin_bel = [&](SiteIndex sp, SiteIndex sn) -> BelId {
+                WireId wp = ctx->getBelPinWire(uarch->get_site_bel(sp, id_PAD), id_PAD);
+                WireId wn = ctx->getBelPinWire(uarch->get_site_bel(sn, id_PAD), id_PAD);
+                auto reach_diffin = [&](WireId w, IdString pin) -> pool<BelId> {
+                    pool<BelId> out;
+                    pool<WireId> seen{w};
+                    std::vector<WireId> frontier{w};
+                    for (int depth = 0; depth < 5; depth++) {
+                        std::vector<WireId> next;
+                        for (WireId cur : frontier) {
+                            for (auto bp : ctx->getWireBelPins(cur))
+                                if (bp.pin == pin && ctx->getBelType(bp.bel) == id_IOB_DIFFINBUF &&
+                                    uarch->bel_name_in_site(bp.bel) == id_DIFFINBUF)
+                                    out.insert(bp.bel);
+                            for (PipId pip : ctx->getPipsDownhill(cur)) {
+                                WireId dst = ctx->getPipDstWire(pip);
+                                if (seen.insert(dst).second)
+                                    next.push_back(dst);
+                            }
+                        }
+                        frontier = std::move(next);
+                    }
+                    return out;
+                };
+                auto p_bels = reach_diffin(wp, ctx->id("DIFF_IN_P"));
+                auto n_bels = reach_diffin(wn, ctx->id("DIFF_IN_N"));
+                for (BelId b : p_bels)
+                    if (n_bels.count(b))
+                        return b;
+                return BelId();
+            };
+            BelId diffin_bel = find_diffin_bel(site_p, site_n);
+            if (diffin_bel == BelId())
+                log_error("%s '%s': P site %s and N site %s do not form a differential pair in %s\n",
+                          xil_iob->type.c_str(ctx), ctx->nameOf(xil_iob), uarch->get_site_name(site_p).c_str(ctx),
+                          uarch->get_site_name(site_n).c_str(ctx), tile_p.c_str());
+
+            CellInfo *diffin = ctx->createCell(int_name(xil_iob->name, "DIFFINBUF", true), id_IOB_DIFFINBUF);
+            diffin->addInput(ctx->id("DIFF_IN_P"));
+            diffin->addInput(ctx->id("DIFF_IN_N"));
+            diffin->addOutput(id_O);
+            diffin->connectPort(ctx->id("DIFF_IN_P"), pad_p_net);
+            diffin->connectPort(ctx->id("DIFF_IN_N"), pad_n_net);
+            NetInfo *diff_o = ctx->createNet(int_name(xil_iob->name, "DIFFINBUF_O", true));
+            diffin->connectPort(id_O, diff_o);
+            for (IdString pname : {ctx->id("DIFF_TERM"), ctx->id("DIFF_TERM_ADV"), ctx->id("IBUF_LOW_PWR")}) {
+                if (xil_iob->params.count(pname))
+                    diffin->params[pname] = xil_iob->params.at(pname);
+                if (xil_iob->attrs.count(pname))
+                    diffin->attrs[pname] = xil_iob->attrs.at(pname);
+            }
+            ctx->bindBel(diffin_bel, diffin, STRENGTH_LOCKED);
+
+            CellInfo *ctrl_p = create_cell(id_IBUFCTRL, int_name(xil_iob->name, "IBUFCTRL", true));
+            ctrl_p->type = id_IOB_IBUFCTRL;
+            ctrl_p->connectPort(id_I, diff_o);
+            ctrl_p->connectPort(id_O, top_out);
+            xil_iob->movePortTo(id_IBUFDISABLE, ctrl_p, id_IBUFDISABLE);
+            ctx->bindBel(uarch->get_site_bel(site_p, ctx->id("IBUFCTRL")), ctrl_p, STRENGTH_LOCKED);
+
+            if (is_diff_out_ibuf) {
+                NetInfo *top_ob = xil_iob->getPort(id_OB);
+                xil_iob->disconnectPort(id_OB);
+                diffin->addOutput(ctx->id("O_B"));
+                NetInfo *diff_ob = ctx->createNet(int_name(xil_iob->name, "DIFFINBUF_OB", true));
+                diffin->connectPort(ctx->id("O_B"), diff_ob);
+                CellInfo *ctrl_n = create_cell(id_IBUFCTRL, int_name(xil_iob->name, "IBUFCTRL_N", true));
+                ctrl_n->type = id_IOB_IBUFCTRL;
+                ctrl_n->connectPort(id_I, diff_ob);
+                if (top_ob != nullptr && top_ob->users.entries() > 0)
+                    ctrl_n->connectPort(id_O, top_ob);
+                ctx->bindBel(uarch->get_site_bel(site_n, ctx->id("IBUFCTRL")), ctrl_n, STRENGTH_LOCKED);
+            }
+        } else {
         // Stay on IBUFDS for every DIFF_OUT variant. That rule maps IB to
         // DIFFI_IN. IBUFDS_INTERMDISABLE_INT's rule does not, so the N pad
         // would not reach the differential input. IBUFDISABLE and
@@ -363,6 +437,7 @@ void XC7Packer::decompose_iob(CellInfo *xil_iob, bool is_hr, const std::string &
             share_input(id_IBUFDISABLE);
             share_input(id_INTERMDISABLE);
         }
+        }
     }
 
     const bool packs_diff_output = is_diff_obuf || is_diff_iobuf;
@@ -375,6 +450,62 @@ void XC7Packer::decompose_iob(CellInfo *xil_iob, bool is_hr, const std::string &
         NPNR_ASSERT(pad_n_net != nullptr);
         auto site_n = pad_site(pad_n_net);
         std::string tile_p = ctx->get_tile_type(site_p.tile).str(ctx);
+        if (is_xcup_io_tile(tile_p)) {
+            const IdString id_diffout_type = ctx->id("HPIOBDIFFOUTBUF_DIFFOUTBUF");
+            auto find_diffout_bel = [&](SiteIndex sp, SiteIndex sn) -> BelId {
+                WireId wp = ctx->getBelPinWire(uarch->get_site_bel(sp, id_PAD), id_PAD);
+                WireId wn = ctx->getBelPinWire(uarch->get_site_bel(sn, id_PAD), id_PAD);
+                auto reach_up = [&](WireId w, IdString pin) -> pool<BelId> {
+                    pool<BelId> out;
+                    pool<WireId> seen{w};
+                    std::vector<WireId> frontier{w};
+                    for (int depth = 0; depth < 5; depth++) {
+                        std::vector<WireId> next;
+                        for (WireId cur : frontier) {
+                            for (auto bp : ctx->getWireBelPins(cur))
+                                if (bp.pin == pin && ctx->getBelType(bp.bel) == id_diffout_type)
+                                    out.insert(bp.bel);
+                            for (PipId pip : ctx->getPipsUphill(cur)) {
+                                WireId src = ctx->getPipSrcWire(pip);
+                                if (seen.insert(src).second)
+                                    next.push_back(src);
+                            }
+                        }
+                        frontier = std::move(next);
+                    }
+                    return out;
+                };
+                auto p_bels = reach_up(wp, ctx->id("AOUT"));
+                auto n_bels = reach_up(wn, ctx->id("BOUT"));
+                for (BelId b : p_bels)
+                    if (n_bels.count(b))
+                        return b;
+                return BelId();
+            };
+            BelId diffout_bel = find_diffout_bel(site_p, site_n);
+            if (diffout_bel == BelId())
+                log_error("%s '%s': P site %s and N site %s have no HPIOBDIFFOUTBUF pair in %s "
+                          "(HDIO banks do not support true differential outputs)\n",
+                          xil_iob->type.c_str(ctx), ctx->nameOf(xil_iob), uarch->get_site_name(site_p).c_str(ctx),
+                          uarch->get_site_name(site_n).c_str(ctx), tile_p.c_str());
+
+            xil_iob->disconnectPort(is_diff_iobuf ? id_IO : id_O);
+            xil_iob->disconnectPort(is_diff_iobuf ? id_IOB : id_OB);
+
+            CellInfo *diffout = ctx->createCell(int_name(xil_iob->name, "DIFFOUTBUF", true), id_diffout_type);
+            diffout->addInput(ctx->id("O_B"));
+            diffout->addOutput(ctx->id("AOUT"));
+            diffout->addOutput(ctx->id("BOUT"));
+            diffout->connectPort(ctx->id("O_B"), xil_iob->getPort(id_I));
+            if (is_diff_iobuf || xil_iob->type == id_OBUFTDS) {
+                diffout->addInput(id_TRI);
+                diffout->connectPort(id_TRI, xil_iob->getPort(id_T));
+            }
+            diffout->connectPort(ctx->id("AOUT"), pad_p_net);
+            diffout->connectPort(ctx->id("BOUT"), pad_n_net);
+            ctx->bindBel(diffout_bel, diffout, STRENGTH_LOCKED);
+            xil_iob->disconnectPort(id_DCITERMDISABLE);
+        } else {
         bool is_iob18 = boost::contains(tile_p, "IOB18");
 
         // Name a pad the way the user wrote it, so a placement complaint can be traced
@@ -477,6 +608,7 @@ void XC7Packer::decompose_iob(CellInfo *xil_iob, bool is_hr, const std::string &
         obuf_n->connectPort(id_DCITERMDISABLE, xil_iob->getPort(id_DCITERMDISABLE));
 
         xil_iob->disconnectPort(id_DCITERMDISABLE);
+        }
     }
 
     // pins.cc accepts several primitives this function does not decompose.
@@ -2391,6 +2523,25 @@ void XC7Packer::pack_gt()
         });
         if (any_gt_loc)
             uarch->apply_loc_constraints(gt_types);
+        // Pre-place any singleton hard block (e.g. CMACE4, SYSMONE4, PCIE40E4 on xcku3p)
+        // so analytic placement anchors connected fabric cells next to its true tile
+        // rather than floating it to the chip center and snapping it away at legalisation.
+        for (auto &cell : ctx->cells) {
+            CellInfo *ci = cell.second.get();
+            if (ci->bel != BelId() || !gt_types.count(ci->type))
+                continue;
+            BelId only_bel;
+            int matches = 0;
+            for (BelId bel : ctx->getBels()) {
+                if (ctx->getBelType(bel) == ci->type) {
+                    only_bel = bel;
+                    if (++matches > 1)
+                        break;
+                }
+            }
+            if (matches == 1 && ctx->checkBelAvail(only_bel))
+                ctx->bindBel(only_bel, ci, STRENGTH_FIXED);
+        }
         const IdString id_bufg_gt_sync = ctx->id("BUFG_GT_BUFG_GT_SYNC");
         const IdString id_bufg_gt = ctx->id("BUFG_GT_BUFG_GT");
         bool did = false;

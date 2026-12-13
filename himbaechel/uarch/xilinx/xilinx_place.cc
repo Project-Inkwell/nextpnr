@@ -430,12 +430,24 @@ bool XilinxImpl::xc7_logic_tile_valid(IdString tile_type, const LogicTileStatus 
                         DBG();
                         return false;
                     }
-                    // Indirect, must use X input
-                    if (x_net == nullptr)
-                        x_net = ff2->ff.d;
-                    else if (x_net != ff2->ff.d) {
-                        DBG();
-                        return false;
+                    // Indirect, must use X input (7-series) or _I bypass input (UltraScale+).
+                    // On UltraScale+, FFMUX*2.BYP shares the lane's _I pin (A_I..H_I)
+                    // with LUT.DI1, so a bypass-fed FF2 cannot co-pack with a LUT-RAM/SRL
+                    // whose DI1 carries a different net.
+                    if (is_usplus) {
+                        NetInfo *di1 = (lut6 && lut6->lut.di1_net) ? lut6->lut.di1_net
+                                                                   : (lut5 ? lut5->lut.di1_net : nullptr);
+                        if (di1 != nullptr && di1 != ff2->ff.d) {
+                            DBG();
+                            return false;
+                        }
+                    } else {
+                        if (x_net == nullptr)
+                            x_net = ff2->ff.d;
+                        else if (x_net != ff2->ff.d) {
+                            DBG();
+                            return false;
+                        }
                     }
                 }
             }
@@ -951,6 +963,50 @@ BelId XilinxImpl::carry8_next(BelId bel) const
     return BelId();
 }
 
+BelId XilinxImpl::dsp48e2_next(BelId alu_bel) const
+{
+    const IdString id_dsp_alu = ctx->id("DSP_ALU");
+    const IdString id_dsp_out = ctx->id("DSP_OUTPUT");
+    const IdString id_pcout0 = ctx->id("PCOUT0");
+    const IdString id_pcin0 = ctx->id("PCIN0");
+    const int site = BelSiteKey::unpack(chip_bel_info(ctx->chip_info, alu_bel).site).site;
+    Loc loc = ctx->getBelLocation(alu_bel);
+    BelId out_bel;
+    for (BelId b : ctx->getBelsByTile(loc.x, loc.y)) {
+        if (ctx->getBelType(b) == id_dsp_out &&
+            BelSiteKey::unpack(chip_bel_info(ctx->chip_info, b).site).site == site) {
+            out_bel = b;
+            break;
+        }
+    }
+    if (out_bel == BelId())
+        return BelId();
+    std::vector<WireId> frontier{ctx->getBelPinWire(out_bel, id_pcout0)}, next;
+    pool<WireId> seen;
+    if (frontier[0] != WireId())
+        seen.insert(frontier[0]);
+    for (int hop = 0; hop < 6; hop++) {
+        next.clear();
+        for (WireId wire : frontier) {
+            if (wire == WireId())
+                continue;
+            for (PipId pip : ctx->getPipsDownhill(wire)) {
+                WireId dst = ctx->getPipDstWire(pip);
+                if (seen.insert(dst).second)
+                    next.push_back(dst);
+            }
+        }
+        for (WireId wire : next) {
+            for (auto bp : ctx->getWireBelPins(wire)) {
+                if (bp.pin == id_pcin0 && bp.bel != alu_bel && ctx->getBelType(bp.bel) == id_dsp_alu)
+                    return bp.bel;
+            }
+        }
+        frontier.swap(next);
+    }
+    return BelId();
+}
+
 bool XilinxImpl::getClusterPlacement(ClusterId cluster, BelId root_bel,
                                      std::vector<std::pair<CellInfo *, BelId>> &placement) const
 {
@@ -987,15 +1043,29 @@ bool XilinxImpl::getClusterPlacement(ClusterId cluster, BelId root_bel,
     if (root->type == ctx->id("DSP_ALU")) {
         if (!ctx->isValidBelForCellType(root->type, root_bel))
             return false;
-        const int root_site = BelSiteKey::unpack(chip_bel_info(ctx->chip_info, root_bel).site).site;
-        Loc root_loc = ctx->getBelLocation(root_bel);
+        int max_step = 0;
+        for (CellInfo *child : root->constr_children)
+            max_step = std::max(max_step, -child->constr_y);
+        std::vector<BelId> chain(max_step + 1);
+        chain[0] = root_bel;
+        for (int s = 1; s <= max_step; s++) {
+            chain[s] = dsp48e2_next(chain[s - 1]);
+            if (chain[s] == BelId())
+                return false;
+        }
         placement.clear();
         placement.emplace_back(root, root_bel);
         for (CellInfo *child : root->constr_children) {
+            int step = -child->constr_y;
+            if (step < 0 || step > max_step)
+                return false;
+            BelId step_alu = chain[step];
+            const int step_site = BelSiteKey::unpack(chip_bel_info(ctx->chip_info, step_alu).site).site;
+            Loc step_loc = ctx->getBelLocation(step_alu);
             BelId found;
-            for (BelId b : ctx->getBelsByTile(root_loc.x, root_loc.y)) {
+            for (BelId b : ctx->getBelsByTile(step_loc.x, step_loc.y)) {
                 if (ctx->getBelType(b) == child->type &&
-                    BelSiteKey::unpack(chip_bel_info(ctx->chip_info, b).site).site == root_site) {
+                    BelSiteKey::unpack(chip_bel_info(ctx->chip_info, b).site).site == step_site) {
                     found = b;
                     break;
                 }
@@ -1045,13 +1115,20 @@ Loc XilinxImpl::getClusterOffset(const CellInfo *cell) const
         return HimbaechelAPI::getClusterOffset(cell);
     }
     if (root->type == ctx->id("DSP_ALU") && root != cell && root->bel != BelId()) {
-        const int root_site = BelSiteKey::unpack(chip_bel_info(ctx->chip_info, root->bel).site).site;
         Loc root_loc = ctx->getBelLocation(root->bel);
-        for (BelId b : ctx->getBelsByTile(root_loc.x, root_loc.y)) {
-            if (ctx->getBelType(b) == cell->type &&
-                BelSiteKey::unpack(chip_bel_info(ctx->chip_info, b).site).site == root_site) {
-                Loc loc = ctx->getBelLocation(b);
-                return Loc(loc.x - root_loc.x, loc.y - root_loc.y, loc.z - root_loc.z);
+        int step = -cell->constr_y;
+        BelId step_alu = root->bel;
+        for (int s = 0; s < step && step_alu != BelId(); s++)
+            step_alu = dsp48e2_next(step_alu);
+        if (step_alu != BelId()) {
+            const int step_site = BelSiteKey::unpack(chip_bel_info(ctx->chip_info, step_alu).site).site;
+            Loc step_loc = ctx->getBelLocation(step_alu);
+            for (BelId b : ctx->getBelsByTile(step_loc.x, step_loc.y)) {
+                if (ctx->getBelType(b) == cell->type &&
+                    BelSiteKey::unpack(chip_bel_info(ctx->chip_info, b).site).site == step_site) {
+                    Loc loc = ctx->getBelLocation(b);
+                    return Loc(loc.x - root_loc.x, loc.y - root_loc.y, loc.z - root_loc.z);
+                }
             }
         }
         return HimbaechelAPI::getClusterOffset(cell);

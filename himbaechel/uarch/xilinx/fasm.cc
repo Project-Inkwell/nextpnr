@@ -5837,6 +5837,7 @@ struct FasmBackend
             out << std::endl;
         }
         dict<std::string, bool> slicem_lclk_inv;
+        pool<std::string> slicem_wa7, slicem_wa8;
         for (auto &entry : by_6lut) {
             CellInfo *lut6 = entry.second.first;
             CellInfo *lut5 = entry.second.second;
@@ -5844,7 +5845,9 @@ struct FasmBackend
             const bool is_srl16 = orig_type == "SRL16E" || orig_type == "SRLC16E";
             const bool is_srl32 = orig_type == "SRLC32E";
             const bool is_srl = is_srl16 || is_srl32;
-            const bool is_dram = lut6 && lut6->attrs.count(id_X_LUT_AS_DRAM);
+            const bool is_dram6 = lut6 && lut6->attrs.count(id_X_LUT_AS_DRAM);
+            const bool is_dram5 = lut5 && lut5->attrs.count(id_X_LUT_AS_DRAM);
+            const bool is_dram = is_dram6 || is_dram5;
             std::vector<bool> init;
             if (is_srl) {
                 // UltraScale+ SLICEM stores each shift-register bit k as a
@@ -5868,27 +5871,39 @@ struct FasmBackend
                 out << (init.at(i) ? '1' : '0');
             out << std::endl;
             if (is_srl || is_dram) {
+                CellInfo *ref = lut6 ? lut6 : lut5;
                 write_usplus_setting(entry.first, "LUTMODE", "RAM");
+                if (is_dram5 && lut5->bel != BelId())
+                    write_usplus_setting(lut5->bel, "LUTMODE", "RAM");
                 if (is_srl) {
                     write_usplus_setting(entry.first, "LUTRAMMODE", is_srl16 ? "SRL16" : "SRL32");
                 } else {
-                    const std::string dtype = str_or_default(lut6->attrs, ctx->id("X_DRAM_ORIG_TYPE"), orig_type);
+                    const std::string dtype = str_or_default(ref->attrs, ctx->id("X_DRAM_ORIG_TYPE"), orig_type);
                     std::string mode = "SPRAM64";
                     if (dtype == "RAM32X1S")
                         mode = "SPRAM32";
-                    else if (dtype == "RAM32X1D" || dtype == "RAMD32")
+                    else if (dtype == "RAM32X1D" || dtype == "RAMD32" || dtype == "RAM32M" || dtype == "RAM32M16")
                         mode = "DPRAM32";
-                    else if (dtype == "RAM64X1D")
+                    else if (dtype == "RAM64X1D" || dtype == "RAM64M" || dtype == "RAM64M8" || dtype == "RAM128X1D" ||
+                             dtype == "RAM256X1D")
                         mode = "DPRAM64";
                     write_usplus_setting(entry.first, "LUTRAMMODE", mode);
                 }
                 const std::string site_prefix = elem.substr(0, elem.rfind('.'));
-                const bool inv = int_or_default(lut6->params, id_IS_WCLK_INVERTED, 0) != 0;
+                const bool inv = int_or_default(ref->params, id_IS_WCLK_INVERTED, 0) != 0;
                 slicem_lclk_inv[site_prefix] = inv;
+                if ((lut6 && lut6->getPort(id_WA7) != nullptr) || (lut5 && lut5->getPort(id_WA7) != nullptr))
+                    slicem_wa7.insert(site_prefix);
+                if ((lut6 && lut6->getPort(id_WA8) != nullptr) || (lut5 && lut5->getPort(id_WA8) != nullptr))
+                    slicem_wa8.insert(site_prefix);
             }
         }
         for (auto &kv : slicem_lclk_inv)
             out << kv.first << ".LCLKINV.INVERT." << (kv.second ? "TRUE" : "FALSE") << std::endl;
+        for (auto &sp : slicem_wa7)
+            out << sp << ".H6LUT.WA7_USED.TRUE" << std::endl;
+        for (auto &sp : slicem_wa8)
+            out << sp << ".H6LUT.WA8_USED.TRUE" << std::endl;
     }
 
     // Each block RAM's settings, as Vivado states a RAMB36E2's or a
@@ -6132,43 +6147,126 @@ struct FasmBackend
         }
     }
 
-    // Each IO buffer of an UltraScale+ bank, as Vivado sets an OBUF's OUTBUF
-    // and an IBUF's INBUF/IBUFCTRL (sites.txt): its port's standard, drive
-    // and slew, IO_TYPE, and IOB_TYPE MASTER on either site of a pair.
+    // Each IO buffer of an UltraScale+ bank (HDIO or HPIO): single-ended
+    // IBUF/OBUF/OBUFT/IOBUF, differential IBUFDS/OBUFDS/OBUFTDS/IOBUFDS,
+    // and PULLTYPE (OFF/PULLUP/PULLDOWN/KEEPER).
     void write_usplus_outputs()
     {
+        const IdString id_diffout_type = ctx->id("HPIOBDIFFOUTBUF_DIFFOUTBUF");
+        const IdString id_diff_in_p = ctx->id("DIFF_IN_P");
+        const IdString id_aout = ctx->id("AOUT");
+        const IdString id_diff_term = ctx->id("DIFF_TERM");
+        const IdString id_diff_term_adv = ctx->id("DIFF_TERM_ADV");
+
         for (auto &cell : ctx->cells) {
             CellInfo *pad = cell.second.get();
-            if (pad->type != id_PAD)
+            if (pad->type != id_PAD || pad->bel == BelId())
+                continue;
+            const std::string tile_type = ctx->get_tile_type(pad->bel.tile).str(ctx);
+            if (!boost::starts_with(tile_type, "HDIO") && !boost::starts_with(tile_type, "HPIO"))
                 continue;
             NetInfo *net = pad->getPort(id_PAD);
             if (net == nullptr)
                 continue;
+
+            const std::string pad_elem = usplus_element(pad->bel);
+            const std::string site_prefix = pad_elem.substr(0, pad_elem.rfind('.'));
             const std::string std = str_or_default(pad->attrs, id_IOSTANDARD, "LVCMOS18");
-            if (net->driver.cell != nullptr && net->driver.cell->type == id_IOB_OUTBUF &&
-                net->driver.cell->bel != BelId()) {
-                BelId bel = net->driver.cell->bel;
-                const int def_drive = (std == "LVCMOS12") ? 8 : 12;
-                write_usplus_setting(bel, "DRIVE", std::to_string(int_or_default(pad->attrs, id_DRIVE, def_drive)));
-                write_usplus_setting(bel, "IOB_TYPE", "MASTER");
-                write_usplus_setting(bel, "IO_TYPE", "OUTPUT");
-                write_usplus_setting(bel, "OSTANDARD", std);
-                write_usplus_setting(bel, "SLEW", str_or_default(pad->attrs, id_SLEW, "SLOW"));
-            }
+            std::string pull = str_or_default(pad->attrs, id_PULLTYPE, "OFF");
+            if (pull.empty() || pull == "NONE")
+                pull = "OFF";
+            out << site_prefix << ".PULL.PULLTYPE." << pull << std::endl;
+
+            CellInfo *outbuf = (net->driver.cell != nullptr && net->driver.cell->type == id_IOB_OUTBUF &&
+                                net->driver.cell->bel != BelId())
+                                       ? net->driver.cell
+                                       : nullptr;
+            CellInfo *diffout = (net->driver.cell != nullptr && net->driver.cell->type == id_diffout_type &&
+                                 net->driver.cell->bel != BelId())
+                                        ? net->driver.cell
+                                        : nullptr;
+            CellInfo *inbuf = nullptr;
+            CellInfo *diffin = nullptr;
             for (auto &usr : net->users) {
-                if (usr.cell->type != id_IOB_INBUF || usr.cell->bel == BelId())
+                if (usr.cell->bel == BelId())
                     continue;
-                write_usplus_setting(usr.cell->bel, "IOB_TYPE", "MASTER");
-                write_usplus_setting(usr.cell->bel, "IO_TYPE", "INPUT");
-                write_usplus_setting(usr.cell->bel, "ISTANDARD", std);
-                NetInfo *mid = usr.cell->getPort(id_O);
-                if (mid != nullptr) {
-                    for (auto &cu : mid->users) {
-                        if (cu.cell->type != id_IOB_IBUFCTRL || cu.cell->bel == BelId())
-                            continue;
-                        write_usplus_setting(cu.cell->bel, "IOB_TYPE", "MASTER");
-                        write_usplus_setting(cu.cell->bel, "IO_TYPE", "INPUT");
-                        write_usplus_setting(cu.cell->bel, "ISTANDARD", std);
+                if (usr.cell->type == id_IOB_INBUF)
+                    inbuf = usr.cell;
+                else if (usr.cell->type == id_IOB_DIFFINBUF)
+                    diffin = usr.cell;
+            }
+
+            if (outbuf != nullptr || inbuf != nullptr) {
+                const std::string io_type = (outbuf != nullptr && inbuf != nullptr) ? "BIDIR"
+                                            : (outbuf != nullptr)                   ? "OUTPUT"
+                                                                                    : "INPUT";
+                const bool has_tri = outbuf != nullptr && outbuf->getPort(id_TRI) != nullptr;
+                if (outbuf != nullptr) {
+                    const int def_drive = (std == "LVCMOS12") ? 8 : 12;
+                    write_usplus_setting(outbuf->bel, "DRIVE",
+                                         std::to_string(int_or_default(pad->attrs, id_DRIVE, def_drive)));
+                    write_usplus_setting(outbuf->bel, "IOB_TYPE", "MASTER");
+                    write_usplus_setting(outbuf->bel, "IO_TYPE", io_type);
+                    write_usplus_setting(outbuf->bel, "OSTANDARD", std);
+                    write_usplus_setting(outbuf->bel, "SLEW", str_or_default(pad->attrs, id_SLEW, "SLOW"));
+                    write_usplus_setting(outbuf->bel, "tstate_b_USED", has_tri ? "TRUE" : "FALSE");
+                }
+                if (inbuf != nullptr) {
+                    write_usplus_setting(inbuf->bel, "IOB_TYPE", "MASTER");
+                    write_usplus_setting(inbuf->bel, "IO_TYPE", io_type);
+                    write_usplus_setting(inbuf->bel, "ISTANDARD", std);
+                    NetInfo *mid = inbuf->getPort(id_O);
+                    if (mid != nullptr) {
+                        for (auto &cu : mid->users) {
+                            if (cu.cell->type != id_IOB_IBUFCTRL || cu.cell->bel == BelId())
+                                continue;
+                            write_usplus_setting(cu.cell->bel, "IOB_TYPE", "MASTER");
+                            write_usplus_setting(cu.cell->bel, "IO_TYPE", io_type);
+                            write_usplus_setting(cu.cell->bel, "ISTANDARD", std);
+                            write_usplus_setting(cu.cell->bel, "tstate_b_USED", has_tri ? "TRUE" : "FALSE");
+                        }
+                    }
+                }
+            }
+
+            if (diffin != nullptr || diffout != nullptr) {
+                const std::string io_type = (diffout != nullptr && diffin != nullptr) ? "BIDIR"
+                                            : (diffout != nullptr)                    ? "OUTPUT"
+                                                                                      : "INPUT";
+                const bool has_tri = diffout != nullptr && diffout->getPort(id_TRI) != nullptr;
+                const bool is_p = (diffin != nullptr && diffin->getPort(id_diff_in_p) == net) ||
+                                  (diffout != nullptr && diffout->getPort(id_aout) == net);
+                const std::string slew = str_or_default(pad->attrs, id_SLEW, "SLOW");
+                if (diffin != nullptr) {
+                    out << site_prefix << ".IBUFCTRL.IO_TYPE." << io_type << std::endl;
+                    out << site_prefix << ".IBUFCTRL.ISTANDARD." << std << std::endl;
+                    if (is_p) {
+                        write_usplus_setting(diffin->bel, "IO_TYPE", io_type);
+                        write_usplus_setting(diffin->bel, "ISTANDARD", std);
+                        if (boost::starts_with(tile_type, "HPIO")) {
+                            std::string dterm = str_or_default(pad->attrs, id_diff_term_adv, "");
+                            if (dterm.empty())
+                                dterm = str_or_default(diffin->attrs, id_diff_term_adv, "");
+                            if (dterm.empty())
+                                dterm = str_or_default(diffin->params, id_diff_term_adv, "");
+                            if (dterm.empty()) {
+                                const std::string dt = str_or_default(
+                                        pad->attrs, id_diff_term, str_or_default(diffin->params, id_diff_term, "FALSE"));
+                                dterm = (dt == "TRUE" || dt == "1") ? "TERM_100" : "TERM_NONE";
+                            }
+                            write_usplus_setting(diffin->bel, "DIFF_TERM_ADV", dterm);
+                        }
+                    }
+                }
+                if (diffout != nullptr) {
+                    out << site_prefix << ".OUTBUF.IO_TYPE." << io_type << std::endl;
+                    out << site_prefix << ".OUTBUF.OSTANDARD." << std << std::endl;
+                    out << site_prefix << ".OUTBUF.SLEW." << slew << std::endl;
+                    if (is_p) {
+                        out << site_prefix << ".OUTBUF.tstate_b_USED." << (has_tri ? "TRUE" : "FALSE") << std::endl;
+                        write_usplus_setting(diffout->bel, "IO_TYPE", io_type);
+                        write_usplus_setting(diffout->bel, "OSTANDARD", std);
+                        write_usplus_setting(diffout->bel, "SLEW", slew);
                     }
                 }
             }
@@ -6210,28 +6308,181 @@ struct FasmBackend
                 out << site_prefix << ".CEINV.INVERT." << (ce_inv ? "TRUE" : "FALSE") << std::endl;
                 out << site_prefix << ".CLRINV.INVERT." << (clr_inv ? "TRUE" : "FALSE") << std::endl;
                 out << site_prefix << ".IINV.INVERT." << (i_inv ? "TRUE" : "FALSE") << std::endl;
-            } else if (ci->type == id_PLL_PLL_TOP) {
+            } else if (ci->type == id_BUFGCTRL) {
                 const std::string element = usplus_element(ci->bel);
                 const std::string site_prefix = element.substr(0, element.rfind('.'));
-                const int mult = int_or_default(ci->params, ctx->id("CLKFBOUT_MULT"), 5);
-                const int div0 = int_or_default(ci->params, ctx->id("CLKOUT0_DIVIDE"), 1);
-                out << site_prefix << ".PLLE4_BASE.CLKFBOUT_MULT." << mult << std::endl;
-                out << site_prefix << ".PLLE4_BASE.CLKOUT0_DIVIDE." << div0 << std::endl;
-            } else if (ci->type == id_MMCM_MMCM_TOP) {
+                const int init_out = int_or_default(ci->params, id_INIT_OUT, 0) != 0;
+                const std::string p0 = str_or_default(ci->params, ctx->id("PRESELECT_I0"), "FALSE");
+                const std::string p1 = str_or_default(ci->params, ctx->id("PRESELECT_I1"), "FALSE");
+                out << site_prefix << ".BUFGCTRL.INIT_OUT." << init_out << std::endl;
+                out << site_prefix << ".BUFGCTRL.PRESELECT_I0." << p0 << std::endl;
+                out << site_prefix << ".BUFGCTRL.PRESELECT_I1." << p1 << std::endl;
+                for (const char *inv : {"IS_CE0_INVERTED", "IS_CE1_INVERTED", "IS_I0_INVERTED", "IS_I1_INVERTED",
+                                        "IS_IGNORE0_INVERTED", "IS_IGNORE1_INVERTED", "IS_S0_INVERTED",
+                                        "IS_S1_INVERTED"}) {
+                    const int v = int_or_default(ci->params, ctx->id(inv), 0) != 0;
+                    out << site_prefix << ".BUFGCTRL." << inv << "[0:0] = 1'b" << v << std::endl;
+                }
+            } else if (ci->type == id_PLL_PLL_TOP || ci->type == id_MMCM_MMCM_TOP) {
+                const bool is_mmcm = (ci->type == id_MMCM_MMCM_TOP);
                 const std::string element = usplus_element(ci->bel);
                 const std::string site_prefix = element.substr(0, element.rfind('.'));
-                auto real_param = [&](const char *name, const char *def) {
+                const std::string block = site_prefix + (is_mmcm ? ".MMCME4_ADV." : ".PLLE4_ADV.");
+                auto emit_vec = [&](const std::string &name, uint32_t val, int width) {
+                    out << block << name << "[" << (width - 1) << ":0] = " << width << "'b";
+                    for (int i = width - 1; i >= 0; i--)
+                        out << ((val >> i) & 1 ? '1' : '0');
+                    out << std::endl;
+                };
+                auto param_d = [&](const char *name, double def) -> double {
                     auto it = ci->params.find(ctx->id(name));
                     if (it == ci->params.end())
-                        return std::string(def);
-                    if (it->second.is_string)
-                        return usplus_real(it->second.as_string());
-                    return std::to_string(it->second.as_int64()) + ".0";
+                        return def;
+                    if (it->second.is_string) {
+                        try {
+                            return std::stod(it->second.as_string());
+                        } catch (...) {
+                            return def;
+                        }
+                    }
+                    return double(it->second.as_int64());
                 };
-                out << site_prefix << ".MMCME4_BASE.CLKFBOUT_MULT_F." << real_param("CLKFBOUT_MULT_F", "5.0")
-                    << std::endl;
-                out << site_prefix << ".MMCME4_BASE.CLKOUT0_DIVIDE_F." << real_param("CLKOUT0_DIVIDE_F", "1.0")
-                    << std::endl;
+                auto encode_divclk = [&](int div) -> uint32_t {
+                    if (div <= 1)
+                        return (1u << 12) | (1u << 6) | 1u; // NC=1, HT=1, LT=1
+                    int ht = div / 2;
+                    int lt = div - ht;
+                    int edge = div & 1;
+                    return (uint32_t(edge) << 13) | (uint32_t(ht & 63) << 6) | uint32_t(lt & 63);
+                };
+                auto encode_counter = [&](double div_f, double phase, double duty, bool allow_frac, int &wf_f_out,
+                                          int &pm_f_out) -> uint32_t {
+                    int e = int(std::llround(div_f * 8.0));
+                    int frac = allow_frac ? (e % 8) : 0;
+                    int whole = e / 8;
+                    if (whole < 1)
+                        whole = 1;
+                    if (frac == 0) {
+                        if (whole == 1) {
+                            wf_f_out = 0;
+                            pm_f_out = 0;
+                            return (1u << 22) | (1u << 12) | (1u << 6) | 1u; // NC=1, EN=1, HT=1, LT=1
+                        }
+                        int ht_half = int(std::llround(whole * duty * 2.0));
+                        ht_half = std::max(1, std::min(2 * whole - 1, ht_half));
+                        int ht = ht_half / 2;
+                        int edge = ht_half & 1;
+                        int lt = whole - ht;
+                        int ph8 = int(std::llround((phase / 360.0) * whole * 8.0));
+                        if (ph8 < 0)
+                            ph8 = ((ph8 % (whole * 8)) + whole * 8) % (whole * 8);
+                        int dt = (ph8 / 8) & 63;
+                        int pm = ph8 & 7;
+                        wf_f_out = 0;
+                        pm_f_out = pm;
+                        return (uint32_t(edge) << 23) | (uint32_t(dt) << 16) | (uint32_t(pm) << 13) | (1u << 12) |
+                               (uint32_t(ht & 63) << 6) | uint32_t(lt & 63);
+                    }
+                    bool odd = (whole & 1) != 0;
+                    bool one_eighth = (frac == 1);
+                    int ht, lt;
+                    if (odd) {
+                        ht = (whole - 1) / 2;
+                        lt = one_eighth ? (ht - 1) : ht;
+                    } else {
+                        ht = lt = whole / 2 - 1;
+                    }
+                    int ph8 = int(std::llround((phase / 360.0) * (e / 8.0) * 8.0));
+                    int dt = (ph8 / 8) & 63;
+                    int pm = ph8 & 7;
+                    int wf_r = odd ? 0 : 1;
+                    wf_f_out = odd ? (one_eighth ? 1 : 0) : (!(one_eighth && whole >= 4) ? 1 : 0);
+                    pm_f_out = (4 * (odd ? 1 : 0) + (frac >> 1) + pm) & 7;
+                    return (uint32_t(frac & 7) << 28) | (1u << 27) | (uint32_t(wf_r) << 26) | (uint32_t(dt) << 16) |
+                           (uint32_t(pm) << 13) | (1u << 12) | (uint32_t(ht & 63) << 6) | uint32_t(lt & 63);
+                };
+
+                const int divclk = int_or_default(ci->params, id_DIVCLK_DIVIDE, 1);
+                const double mult_f = param_d(is_mmcm ? "CLKFBOUT_MULT_F" : "CLKFBOUT_MULT", 5.0);
+                const int m_idx = std::max(1, std::min(64, int(std::llround(mult_f))));
+                const uint64_t lk = uint64_t(Xc7MMCM::lk_table[m_idx - 1]);
+                const uint32_t l1 = uint32_t((lk >> 20) & 0x3ffu);
+                const uint32_t l2 = uint32_t((((lk >> 30) & 0x1fu) << 10) | (lk & 0x3ffu));
+                const uint32_t l3 =
+                        uint32_t((is_mmcm ? 0x8000u : 0u) | (((lk >> 35) & 0x1fu) << 10) | ((lk >> 10) & 0x3ffu));
+
+                auto usplus_mmcm_filt = [](int m) -> uint32_t {
+                    if (m <= 4) return 0x999099u;
+                    if (m <= 7) return 0x899099u;
+                    if (m == 8) return 0x119098u;
+                    if (m <= 10) return 0x819099u;
+                    if (m == 11) return 0x989098u;
+                    if (m == 12) return 0x989099u;
+                    if (m <= 15) return 0x019099u;
+                    if (m <= 18) return 0x189098u;
+                    if (m <= 20) return 0x889098u;
+                    if (m <= 25) return 0x889099u;
+                    if (m <= 29) return 0x909091u;
+                    if (m <= 34) return 0x909098u;
+                    if (m <= 41) return 0x909099u;
+                    return 0x089099u;
+                };
+                auto usplus_pll_filt = [](int m) -> uint32_t {
+                    static const uint32_t tbl[22] = {
+                        0x819009u, 0x819009u, 0x819009u, 0x819009u, // 0..3
+                        0x819009u, 0x019009u, 0x989010u, 0x989010u, // 4..7
+                        0x889009u, 0x819019u, 0x819019u, 0x189011u, // 8..11
+                        0x119090u, 0x889011u, 0x189018u, 0x889018u, // 12..15
+                        0x189019u, 0x119099u, 0x189090u, 0x189090u, // 16..19
+                        0x189090u, 0x189090u                        // 20..21
+                    };
+                    return tbl[std::max(0, std::min(21, m))];
+                };
+
+                emit_vec("DIVCLK_REG", encode_divclk(divclk), 14);
+                emit_vec("LOCK_REG1", l1, 16);
+                emit_vec("LOCK_REG2", l2, 16);
+                emit_vec("LOCK_REG3", l3, 16);
+                emit_vec("FILT_REG", is_mmcm ? usplus_mmcm_filt(m_idx) : usplus_pll_filt(m_idx), 24);
+
+                if (is_mmcm) {
+                    int wf0 = 0, pmf0 = 0, wffb = 0, pmffb = 0, dummy = 0;
+                    uint32_t r0 = encode_counter(param_d("CLKOUT0_DIVIDE_F", 1.0), param_d("CLKOUT0_PHASE", 0.0),
+                                                 param_d("CLKOUT0_DUTY_CYCLE", 0.5), true, wf0, pmf0);
+                    uint32_t rfb = encode_counter(mult_f, param_d("CLKFBOUT_PHASE", 0.0), 0.5, true, wffb, pmffb);
+                    uint32_t r1 = encode_counter(param_d("CLKOUT1_DIVIDE", 1.0), param_d("CLKOUT1_PHASE", 0.0),
+                                                 param_d("CLKOUT1_DUTY_CYCLE", 0.5), false, dummy, dummy);
+                    uint32_t r2 = encode_counter(param_d("CLKOUT2_DIVIDE", 1.0), param_d("CLKOUT2_PHASE", 0.0),
+                                                 param_d("CLKOUT2_DUTY_CYCLE", 0.5), false, dummy, dummy);
+                    uint32_t r3 = encode_counter(param_d("CLKOUT3_DIVIDE", 1.0), param_d("CLKOUT3_PHASE", 0.0),
+                                                 param_d("CLKOUT3_DUTY_CYCLE", 0.5), false, dummy, dummy);
+                    uint32_t r4 = encode_counter(param_d("CLKOUT4_DIVIDE", 1.0), param_d("CLKOUT4_PHASE", 0.0),
+                                                 param_d("CLKOUT4_DUTY_CYCLE", 0.5), false, dummy, dummy);
+                    uint32_t r5 = encode_counter(param_d("CLKOUT5_DIVIDE", 1.0), param_d("CLKOUT5_PHASE", 0.0),
+                                                 param_d("CLKOUT5_DUTY_CYCLE", 0.5), false, dummy, dummy);
+                    uint32_t r6 = encode_counter(param_d("CLKOUT6_DIVIDE", 1.0), param_d("CLKOUT6_PHASE", 0.0),
+                                                 param_d("CLKOUT6_DUTY_CYCLE", 0.5), false, dummy, dummy);
+                    r5 |= (uint32_t(pmf0 & 7) << 29) | (uint32_t(wf0 & 1) << 28);
+                    r6 |= (uint32_t(pmffb & 7) << 29) | (uint32_t(wffb & 1) << 28);
+                    emit_vec("CLKOUT0_REG", r0, 32);
+                    emit_vec("CLKOUT1_REG", r1, 26);
+                    emit_vec("CLKOUT2_REG", r2, 26);
+                    emit_vec("CLKOUT3_REG", r3, 26);
+                    emit_vec("CLKOUT4_REG", r4, 26);
+                    emit_vec("CLKOUT5_REG", r5, 32);
+                    emit_vec("CLKOUT6_REG", r6, 32);
+                    emit_vec("CLKFBOUT_REG", rfb, 32);
+                } else {
+                    int dummy = 0;
+                    uint32_t r0 = encode_counter(param_d("CLKOUT0_DIVIDE", 1.0), param_d("CLKOUT0_PHASE", 0.0),
+                                                 param_d("CLKOUT0_DUTY_CYCLE", 0.5), false, dummy, dummy);
+                    uint32_t r1 = encode_counter(param_d("CLKOUT1_DIVIDE", 1.0), param_d("CLKOUT1_PHASE", 0.0),
+                                                 param_d("CLKOUT1_DUTY_CYCLE", 0.5), false, dummy, dummy);
+                    uint32_t rfb = encode_counter(mult_f, param_d("CLKFBOUT_PHASE", 0.0), 0.5, false, dummy, dummy);
+                    emit_vec("CLKOUT0_REG", r0, 26);
+                    emit_vec("CLKOUT1_REG", r1, 26);
+                    emit_vec("CLKFBOUT_REG", rfb, 26);
+                }
             } else if (ci->type == ctx->id("STARTUP")) {
                 write_usplus_setting(ci->bel, "PROG_USR", "FALSE");
                 for (auto &pin : startup_pins) {
@@ -6356,7 +6607,10 @@ struct FasmBackend
                     str_or_default(ci->attrs, ctx->id("X_CYINIT_BOT"),
                                    ci->getPort(id_CIN) != nullptr ? "CIN" : (ci->getPort(id_AX) != nullptr ? "AX" : "GND"));
             write_usplus_setting(ci->bel, "CYINIT_BOT", cyinit);
-            write_usplus_setting(ci->bel, "CYINIT_TOP", "CIN");
+            const std::string cyinit_top =
+                    str_or_default(ci->attrs, ctx->id("X_CYINIT_TOP"),
+                                   ci->getPort(ctx->id("EX")) != nullptr ? "EX" : "CIN");
+            write_usplus_setting(ci->bel, "CYINIT_TOP", cyinit_top);
             for (int k = 0; k < 8; k++) {
                 bool d5 = ci->getPort(ctx->idf("DI%d", k)) != nullptr;
                 write_usplus_setting(ci->bel, std::string("d5") + letters[k] + "_USED", d5 ? "TRUE" : "FALSE");

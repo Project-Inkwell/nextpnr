@@ -463,7 +463,7 @@ void XilinxPacker::pack_dram()
                     z--;
                 }
                 // Decode mux tree using MUXF[78]
-                create_muxf_tree(base, "SPO", spo_pre, addressw_high, spo, m256 ? 4 : 2);
+                create_muxf_tree(base, "SPO", spo_pre, addressw_high, spo, m256 ? (height - 4) : (height - 2));
 
                 std::vector<NetInfo *> addressr_64, addressr_high;
                 for (int i = 0; i < (m256 ? 8 : 7); i++) {
@@ -477,10 +477,11 @@ void XilinxPacker::pack_dram()
                                                     addressr_64, ci->getPort(id_D), dpo_i, z, ci);
                     dpo_pre.push_back(dpo_i);
                     dpr->params[id_INIT] = init.extract(i * 64, 64);
+                    dpr->attrs[ctx->id("X_DRAM_ORIG_TYPE")] = ci->type.str(ctx);
                     z--;
                 }
                 // Decode mux tree using MUXF[78]
-                create_muxf_tree(base, "DPO", dpo_pre, addressr_high, dpo, 0);
+                create_muxf_tree(base, "DPO", dpo_pre, addressr_high, dpo, m256 ? (height - 8) : (height - 4));
 
                 packed_cells.insert(ci->name);
             }
@@ -511,27 +512,30 @@ void XilinxPacker::pack_dram()
                     z--;
                 }
                 // Decode mux tree using MUXF[78]
-                create_muxf_tree(base, "O", o_pre, addressw_high, o, m256 ? 0 : 2);
+                create_muxf_tree(base, "O", o_pre, addressw_high, o, m256 ? (height - 4) : (height - 2));
                 packed_cells.insert(ci->name);
             }
         }
     }
-    // Whole-SLICE DRAM
+    // Whole-SLICE DRAM (RAM32M, RAM64M, and UltraScale+ 8-LUT RAM32M16, RAM64M8)
     for (auto &cell : ctx->cells) {
         CellInfo *ci = cell.second.get();
-        if (ci->type.in(id_RAM64M, id_RAM32M)) {
-            bool is_64 = (cell.second->type == id_RAM64M);
+        if (ci->type.in(id_RAM64M, id_RAM32M, id_RAM64M8, id_RAM32M16)) {
+            bool is_64 = ci->type.in(id_RAM64M, id_RAM64M8);
+            bool is_8lut = ci->type.in(id_RAM64M8, id_RAM32M16);
+            int nports = is_8lut ? 8 : 4;
             int abits = is_64 ? 6 : 5;
             int dbits = is_64 ? 1 : 2;
+            char wport_ch = is_8lut ? 'H' : 'D';
             DRAMControlSet dcs;
             for (int i = 0; i < abits; i++)
-                dcs.wa.push_back(ci->getPort(ctx->idf("ADDRD[%d]", i)));
+                dcs.wa.push_back(ci->getPort(ctx->idf("ADDR%c[%d]", wport_ch, i)));
             dcs.wclk = ci->getPort(id_WCLK);
             dcs.we = ci->getPort(id_WE);
             dcs.wclk_inv = bool_or_default(ci->params, id_IS_WCLK_INVERTED);
             CellInfo *base = nullptr;
-            int zoffset = /*ctx->xc7 ? 0 : 4*/ 0;
-            for (int i = 0; i < 4; i++) {
+            int zoffset = is_8lut ? 0 : (height - 4);
+            for (int i = 0; i < nports; i++) {
                 std::vector<NetInfo *> address;
                 for (int j = 0; j < abits; j++) {
                     address.push_back(ci->getPort(ctx->idf("ADDR%c[%d]", 'A' + i, j)));
@@ -543,6 +547,7 @@ void XilinxPacker::pack_dram()
                     ci->disconnectPort(ctx->idf("DO%c", 'A' + i));
                     CellInfo *dram = create_dram_lut(stringf("%s/DPR%d", ctx->nameOf(ci), i), base, dcs, address, di,
                                                      dout, zoffset + i, ci);
+                    dram->attrs[ctx->id("X_DRAM_ORIG_TYPE")] = ci->type.str(ctx);
                     if (base == nullptr)
                         base = dram;
                     if (ci->params.count(ctx->idf("INIT_%c", 'A' + i)))
@@ -555,6 +560,7 @@ void XilinxPacker::pack_dram()
                         ci->disconnectPort(ctx->idf("DO%c[%d]", 'A' + i, j));
                         CellInfo *dram = create_dram32_lut(stringf("%s/DPR%d_%d", ctx->nameOf(ci), i, j), base, dcs,
                                                            address, di, dout, (j == 0), zoffset + i, ci);
+                        dram->attrs[ctx->id("X_DRAM_ORIG_TYPE")] = ci->type.str(ctx);
                         if (base == nullptr)
                             base = dram;
                         if (ci->params.count(ctx->idf("INIT_%c", 'A' + i))) {

@@ -135,6 +135,12 @@ void XC7Packer::pack_dsps()
             }
         };
 
+        struct PackedDsp {
+            CellInfo *alu, *ab, *out;
+            std::vector<CellInfo *> sub;
+        };
+        std::vector<PackedDsp> packed_dsps;
+        dict<IdString, int> sub_to_dsp;
         for (CellInfo *ci : dsps) {
             const std::string pfx = ci->name.str(ctx);
             auto mk = [&](const char *sub) {
@@ -271,7 +277,53 @@ void XC7Packer::pack_dsps()
                 wire_bus(pfx, out, "CCOUT_FB", alu, "CCOUT", 1);
             }
 
+            int idx = int(packed_dsps.size());
+            std::vector<CellInfo *> subs{alu, ab, cdata, pdata, preadd, mult, mdata, out};
+            for (CellInfo *s : subs)
+                sub_to_dsp[s->name] = idx;
+            packed_dsps.push_back({alu, ab, out, subs});
             packed_cells.insert(ci->name);
+        }
+        // Chain cascaded DSP48E2 blocks (PCOUT->PCIN, ACOUT->ACIN, BCOUT->BCIN,
+        // CARRYCASCOUT->CARRYCASCIN) into a single vertical cluster so
+        // getClusterPlacement() places them along the dedicated cascade column.
+        std::vector<int> prev_dsp(packed_dsps.size(), -1), next_dsp(packed_dsps.size(), -1);
+        auto check_casc = [&](int dst_idx, CellInfo *c, const char *in_pin) {
+            NetInfo *n = c->getPort(ctx->id(in_pin));
+            if (n == nullptr || n->driver.cell == nullptr)
+                return;
+            auto it = sub_to_dsp.find(n->driver.cell->name);
+            if (it == sub_to_dsp.end() || it->second == dst_idx)
+                return;
+            int src_idx = it->second;
+            prev_dsp[dst_idx] = src_idx;
+            next_dsp[src_idx] = dst_idx;
+        };
+        for (int i = 0; i < int(packed_dsps.size()); i++) {
+            check_casc(i, packed_dsps[i].alu, "PCIN0");
+            check_casc(i, packed_dsps[i].alu, "CARRYCASCIN");
+            check_casc(i, packed_dsps[i].ab, "ACIN0");
+            check_casc(i, packed_dsps[i].ab, "BCIN0");
+        }
+        for (int i = 0; i < int(packed_dsps.size()); i++) {
+            if (prev_dsp[i] != -1 || next_dsp[i] == -1)
+                continue;
+            CellInfo *root = packed_dsps[i].alu;
+            int cur = next_dsp[i];
+            int step = 1;
+            while (cur != -1) {
+                CellInfo *calu = packed_dsps[cur].alu;
+                calu->constr_children.clear();
+                for (CellInfo *s : packed_dsps[cur].sub) {
+                    s->cluster = root->name;
+                    s->constr_x = 0;
+                    s->constr_y = -step;
+                    root->constr_children.push_back(s);
+                }
+                cur = next_dsp[cur];
+                step++;
+            }
+            log_info("   Chained %d cascaded DSP48E2 blocks rooted at '%s'.\n", step, root->name.c_str(ctx));
         }
         flush_cells();
         log_info("   Packed %zu DSP48E2 block(s) into sub-BEL clusters.\n", dsps.size());

@@ -575,6 +575,15 @@ if (cell.second->type.in(id_BUFR, id_BUFR_BUFR)) {
             if (through_bufg)
                 return true;
         }
+        // On UltraScale+ HDIO/HPIO tiles, never route single-ended I/T across the
+        // M<->S partner-site pseudo-differential wires (*_OUTB_B_IN_PIN / *_TSTATE_IN_PIN):
+        // OUTMUX/TRIMUX default to OP/TSP, so partner-site routes silently drop I or T.
+        if (boost::starts_with(tts, "HDIO_") || boost::starts_with(tts, "HPIO_")) {
+            const auto &tile_data = chip_tile_info(ctx->chip_info, pip.tile);
+            const std::string ds = IdString(tile_data.wires[pip_data.dst_wire].name).str(ctx);
+            if (boost::ends_with(ds, "_OUTB_B_IN_PIN") || boost::ends_with(ds, "_TSTATE_IN_PIN"))
+                return true;
+        }
         // An UltraScale+ INT_INTF tile hands each IMUX to its block's input
         // either directly or through a DELAYWIRE.  Vivado takes the delay where
         // the block samples later than the fabric launches -- a PCIe core's
