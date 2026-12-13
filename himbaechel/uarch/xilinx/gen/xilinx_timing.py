@@ -33,16 +33,26 @@ from himbaechel_dbgen.chip import ClockEdge, TimingValue
 # cells take the variant named after the packer's attribute (X_LUT_AS_DRAM,
 # X_LUT_AS_SRL; assign_cell_tags in xilinx.cc).
 LUT = ("LUT6", "SLICEL/A6LUT")
+LUT5 = ("LUT5", "SLICEL/A5LUT")
 RAM = ("RAMD64E", "SLICEM/A6LUT")
+RAM32 = [("RAMD32", "SLICEM/A5LUT"), ("RAMD32", "SLICEM/A6LUT")]
 SRL = ("SRLC32E", "SLICEM/A6LUT")
+COMB_CELLS = {
+    "F7MUX": ("MUXF7",),
+    "F8MUX": ("MUXF8",),
+    "F9MUX": ("MUXF9",),
+    "IOB_INBUF": ("INBUF",),
+    "IOB_IBUFCTRL": ("IBUFCTRL",),
+    "IOB_OUTBUF": ("OBUF", "OBUFT"),
+}
 CLOCK_BUFFERS = {
     "BUFCE_BUFCE": ("BUFGCE", "BUFGCE/BUFCE"),
     "BUFGCE_DIV_BUFGCE_DIV": ("BUFGCE_DIV", "BUFGCE_DIV/BUFGCE_DIV"),
     "BUFGCTRL": ("BUFGCTRL", "BUFGCTRL/BUFGCTRL"),
 }
 CELLS = {
-    "SLICE_LUTX": ([LUT, RAM, SRL], False),
-    "X_LUT_AS_DRAM": ([LUT, RAM], True),
+    "SLICE_LUTX": ([LUT, LUT5, RAM, SRL, *RAM32], False),
+    "X_LUT_AS_DRAM": ([LUT, RAM, *RAM32], True),
     "X_LUT_AS_SRL": ([LUT, SRL], True),
     "SLICE_FFX": ([("FDRE", "SLICEL/AFF")], True),
     "CARRY4": ([("CARRY4", "SLICEL/CARRY4")], True),
@@ -240,10 +250,26 @@ class TimingDir:
                     seen.add(("check", e.pin))
                     cell.add_setup_hold(clocks(e.pin, clock), e.pin, EDGES[edge], value(span(e.setup)), value(span(e.hold)))
 
+    def comb_variants(self, grade):
+        # A packed type can occupy several BELs. Bound delays across them.
+        for variant, types in COMB_CELLS.items():
+            delays = defaultdict(list)
+            for (kind, _), grades in self.cells.items():
+                if kind in types:
+                    for entry in grades.get(grade, []):
+                        if isinstance(entry, parse_sdf.IOPath):
+                            delays[entry.from_pin, entry.to_pin].append(corners(entry))
+            if delays:
+                cell = self.timing.add_cell_variant(grade, variant)
+                for (src, dst), values in sorted(delays.items()):
+                    lo, hi, slow_lo, slow_hi = zip(*values)
+                    cell.add_comb_arc(src, dst, value((min(lo), max(hi), min(slow_lo), max(slow_hi))))
+
     def cell_variants(self, fallback={}):
         """Every grade's cell variants; an arc the directory lacks takes
         `fallback`'s for its variant (X-Ray's SDF entries)."""
         for g in self.grades:
+            self.comb_variants(g)
             for variant, source in CLOCK_BUFFERS.items():
                 entries = self.cells.get(source, {}).get(g)
                 if not entries:

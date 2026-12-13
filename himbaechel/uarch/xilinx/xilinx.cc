@@ -1795,6 +1795,16 @@ bool XilinxImpl::getCellDelay(const CellInfo *cell, IdString fromPort, IdString 
     // inputs a LUT does read X_ORIG_PORT_<pin>; when a LUT has them, a pin without one has no arc to the output.
     const bool is_lut = cell->type == id_SLICE_LUTX;
     if (is_lut) {
+        // A constant LUT (e.g. $PACKER_GND_LUT sharing a 5LUT/6LUT pair) has no
+        // logical dependency on its physical inputs, so no combinational arc.
+        if (!cell->attrs.count(id_X_LUT_AS_DRAM) && !cell->attrs.count(id_X_LUT_AS_SRL)) {
+            auto it = cell->params.find(id_INIT);
+            if (it != cell->params.end() && !it->second.is_string && !it->second.str.empty()) {
+                const std::string &bits = it->second.str;
+                if (bits.find('1') == std::string::npos || bits.find('0') == std::string::npos)
+                    return false;
+            }
+        }
         static const IdString pins[6] = {id_A1, id_A2, id_A3, id_A4, id_A5, id_A6};
         const IdString *orig = x_orig_port_ids; // this context's, not a static's from the first context
         for (int i = 0; i < 6; i++) {

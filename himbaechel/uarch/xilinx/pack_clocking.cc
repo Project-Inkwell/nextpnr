@@ -18,7 +18,9 @@
  */
 
 #include <algorithm>
+#include <boost/algorithm/string/predicate.hpp>
 #include <boost/optional.hpp>
+#include <cmath>
 #include <iterator>
 #include <queue>
 #include <unordered_set>
@@ -1103,7 +1105,7 @@ void XilinxPacker::generate_constraints()
         pool<IdString> changed_cells;
         for (auto net : changed_nets) {
             for (auto &user : ctx->nets.at(net)->users)
-                if (user.port.in(id_CLKIN1, id_I0, id_I1, id_I, id_PAD))
+                if (user.port.in(id_CLKIN, id_CLKIN1, id_I0, id_I1, id_I, id_PAD))
                     changed_cells.insert(user.cell->name);
         }
         changed_nets.clear();
@@ -1112,7 +1114,9 @@ void XilinxPacker::generate_constraints()
             if (ci->type == id_BUFGCTRL) {
                 copy_constraint(ci, id_I0, id_O, 1);
                 copy_constraint(ci, id_I1, id_O, 1);
-            } else if (ci->type.in(id_BUFCE_BUFCE, id_BUFHCE_BUFHCE, id_BUFIO_BUFIO, id_BUFMRCE)) {
+            } else if (ci->type == id_IOB_INBUF) {
+                copy_constraint(ci, id_PAD, id_O);
+            } else if (ci->type.in(id_IOB_IBUFCTRL, id_BUFCE_BUFCE, id_BUFHCE_BUFHCE, id_BUFIO_BUFIO, id_BUFMRCE)) {
                 copy_constraint(ci, id_I, id_O, 1);
             } else if (ci->type == id_BUFGCE_DIV_BUFGCE_DIV) {
                 int divide = int_or_default(ci->params, ctx->id("BUFGCE_DIVIDE"), 1);
@@ -1135,6 +1139,24 @@ void XilinxPacker::generate_constraints()
             } else if (ci->type.in(id_IOB33M_INBUF_EN, id_IOB33S_INBUF_EN, id_IOB33_INBUF_EN, id_IOB18_INBUF_DCIEN,
                                    id_IOB18M_INBUF_DCIEN)) {
                 copy_constraint(ci, id_PAD, id_OUT, 1);
+            } else if (ci->type.in(id_PLL_PLL_TOP, id_MMCM_MMCM_TOP)) {
+                bool mmcm = ci->type == id_MMCM_MMCM_TOP;
+                double mult = float_or_default(ci, mmcm ? id_CLKFBOUT_MULT_F : id_CLKFBOUT_MULT, 5);
+                double div = float_or_default(ci, ctx->id(mmcm ? "CLKOUT0_DIVIDE_F" : "CLKOUT0_DIVIDE"), 1);
+                if (!std::isfinite(mult) || !std::isfinite(div) || mult <= 0 || div <= 0 ||
+                    int_or_default(ci->params, id_DIVCLK_DIVIDE, 1) != 1 ||
+                    float_or_default(ci, ctx->id("CLKFBOUT_PHASE"), 0) != 0 ||
+                    float_or_default(ci, ctx->id("CLKOUT0_PHASE"), 0) != 0 ||
+                    float_or_default(ci, ctx->id("CLKOUT0_DUTY_CYCLE"), 0.5) != 0.5)
+                    log_error("%s '%s' requires positive ratios, DIVCLK_DIVIDE=1, zero phase and 50%% duty cycle\n",
+                              ctx->nameOf(ci->type), ctx->nameOf(ci));
+                for (auto &port : ci->ports) {
+                    if (port.second.net && !port.second.net->users.empty() && port.second.type == PORT_OUT &&
+                        boost::starts_with(port.first.str(ctx), "CLKOUT") && port.first != ctx->id("CLKOUT0"))
+                        log_error("%s '%s': unsupported clock output %s\n", ctx->nameOf(ci->type), ctx->nameOf(ci),
+                                  ctx->nameOf(port.first));
+                }
+                copy_constraint(ci, mmcm ? id_CLKIN1 : id_CLKIN, ctx->id("CLKOUT0"), mult / div);
             } else if (ci->type.in(id_MMCME2_ADV_MMCME2_ADV, id_PLLE2_ADV_PLLE2_ADV)) {
                 delay_t period_in;
                 if (!get_period(ci, id_CLKIN1, period_in))

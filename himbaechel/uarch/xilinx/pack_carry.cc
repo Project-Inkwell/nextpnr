@@ -81,6 +81,10 @@ void XilinxPacker::split_carry4s()
     for (CellInfo *ci : carries) {
         const bool is_c8 = ci->type == id_CARRY8;
         const int width = is_c8 ? 8 : 4;
+        const auto mode = str_or_default(ci->params, id_CARRY_TYPE, "SINGLE_CY8");
+        if (is_c8 && mode != "SINGLE_CY8" && mode != "DUAL_CY4")
+            log_error("CARRY8 '%s': invalid CARRY_TYPE '%s'\n", ctx->nameOf(ci), mode.c_str());
+        NetInfo *top = ci->getPort(ctx->id("CI_TOP"));
         NetInfo *cin = ci->getPort(id_CI);
         if (!is_c8 && (cin == nullptr || cin->name == ctx->id("$PACKER_GND_NET"))) {
             cin = ci->getPort(id_CYINIT);
@@ -92,6 +96,8 @@ void XilinxPacker::split_carry4s()
             ci->disconnectPort(ctx->id("CI_TOP"));
 
         for (int i = 0; i < width; i++) {
+            if (i == 4 && mode == "DUAL_CY4")
+                cin = top;
             CellInfo *xorcy = create_cell(id_XORCY, ctx->idf("%s$split$xorcy%d", ci->name.c_str(ctx), i));
             CellInfo *muxcy = create_cell(id_MUXCY, ctx->idf("%s$split$muxcy%d", ci->name.c_str(ctx), i));
             muxcy->connectPort(id_CI, cin);
@@ -129,7 +135,7 @@ void XC7Packer::pack_carries()
     }
 
     // Create chains from root MUXCYs
-    pool<IdString> processed_muxcys;
+    pool<IdString> paired_xorcys;
     std::vector<CarryGroup> groups;
     int muxcy_count = 0, xorcy_count = 0;
     for (auto root : root_muxcys) {
@@ -149,7 +155,7 @@ void XC7Packer::pack_carries()
                     if (user.cell->type == id_XORCY && user.port == id_LI) {
                         CellInfo *xorcy = user.cell;
                         NetInfo *xor_ci = xorcy->getPort(id_CI);
-                        if (xor_ci == mux_ci) {
+                        if (xor_ci == mux_ci && paired_xorcys.insert(xorcy->name).second) {
                             group.xorcys.back() = xorcy;
                             ++xorcy_count;
                             break;

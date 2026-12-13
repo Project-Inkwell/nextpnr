@@ -46,6 +46,7 @@ void XilinxImpl::parse_xdc(const std::string &filename)
     int lineno = 0;
     unsigned num_errors = 0;
     int missing_targets = 0;
+    const bool kintex_usplus = boost::starts_with(ctx->args.device, "xcku");
 
     auto isempty = [](const std::string &str) {
         return std::all_of(str.begin(), str.end(), [](char c) { return std::isspace(c); });
@@ -427,6 +428,8 @@ void XilinxImpl::parse_xdc(const std::string &filename)
             int cursor = 1;
             for (cursor = 1; cursor < int(arguments.size()); cursor++) {
                 std::string opt = arguments.at(cursor);
+                if (kintex_usplus && (opt == "-add" || opt == "-waveform"))
+                    log_error("Unsupported create_clock option '%s' (on line %d)\n", opt.c_str(), lineno);
                 if (opt == "-add") {
                     log_warning("ignoring unsupported XDC option '%s' (on line %d)\n", opt.c_str(), lineno);
                 } else if (opt == "-name" || opt == "-waveform") {
@@ -438,7 +441,10 @@ void XilinxImpl::parse_xdc(const std::string &filename)
                         log_error("create_clock -period without a value (on line %d)\n", lineno);
                     cursor++;
                     try {
-                        period = std::stod(arguments.at(cursor));
+                        size_t consumed;
+                        period = std::stod(arguments.at(cursor), &consumed);
+                        if (consumed != arguments.at(cursor).size())
+                            log_error("Invalid clock period '%s' (on line %d)\n", arguments.at(cursor).c_str(), lineno);
                     } catch (const std::logic_error &) {
                         log_error("create_clock -period '%s' is not a number (on line %d)\n",
                                   arguments.at(cursor).c_str(), lineno);
@@ -462,6 +468,8 @@ void XilinxImpl::parse_xdc(const std::string &filename)
             // All remaining arguments are supposed to designate ports/nets
             std::vector<NetInfo *> dest;
             if (cursor >= int(arguments.size())) {
+                if (kintex_usplus)
+                    log_error("create_clock requires a target (on line %d)\n", lineno);
                 // virtual clock (no target ports/nets): not supported; skip it
                 // instead of silently constraining nothing
                 log_warning("ignoring virtual clock (unsupported, on line %d)\n", lineno);
@@ -469,6 +477,9 @@ void XilinxImpl::parse_xdc(const std::string &filename)
             }
             for (; cursor < (int)arguments.size(); cursor++) {
                 std::vector<NetInfo *> dest_loc = get_nets(arguments.at(cursor));
+                if (kintex_usplus && dest_loc.empty())
+                    log_error("create_clock target '%s' matched nothing (on line %d)\n", arguments.at(cursor).c_str(),
+                              lineno);
                 if (dest_loc.empty())
                     log_warning("create_clock: target %s matched nothing, so the %.3f ns constraint "
                                 "was NOT applied (on line %d). The clock domain keeps the default "
@@ -656,6 +667,10 @@ void XilinxImpl::parse_xdc(const std::string &filename)
                 log_info("set_multicycle_path: setup multicycle %d tagged on %d cells (on line %d)\n", cycles,
                          int(tagged.size()), lineno);
         } else {
+            if (kintex_usplus && (cmd == "create_generated_clock" || cmd == "set_input_delay" ||
+                                  cmd == "set_output_delay" || cmd == "set_false_path" || cmd == "set_max_delay" ||
+                                  cmd == "set_min_delay" || cmd == "set_bus_skew" || boost::starts_with(cmd, "set_clock_")))
+                log_error("Unsupported timing constraint '%s' (on line %d)\n", cmd.c_str(), lineno);
             log_warning("ignoring unsupported XDC command '%s' (on line %d)\n", cmd.c_str(), lineno);
         }
 
