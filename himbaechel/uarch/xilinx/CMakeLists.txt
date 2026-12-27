@@ -29,6 +29,7 @@ set(TEST_SOURCES
     tests/fasm_test.cc
     tests/pack_test.cc
     tests/part_resources_test.cc
+    tests/usplus_input_delay_test.cc
     tests/xdc_test.cc
 )
 
@@ -117,3 +118,27 @@ foreach (device ${HIMBAECHEL_XILINX_DEVICES})
         MODE    binary
     )
 endforeach()
+
+# The unit tests' own UltraScale+ chipdb: a few synthetic tiles
+# (tests/usplus_synthetic_chipdb.py), so the xcku3p code paths are tested
+# without the device database.
+if (BUILD_TESTS)
+    add_bba_produce_command(
+        TARGET  nextpnr-himbaechel-xilinx-bba
+        COMMAND ${XilinxChipdb_Python3_EXECUTABLE}
+            ${CMAKE_CURRENT_SOURCE_DIR}/tests/usplus_synthetic_chipdb.py
+            --bba ${CMAKE_CURRENT_BINARY_DIR}/chipdb-usplus-synthetic.bba.new
+        OUTPUT
+            ${CMAKE_CURRENT_BINARY_DIR}/chipdb-usplus-synthetic.bba
+        INPUTS
+            ${CMAKE_CURRENT_SOURCE_DIR}/tests/usplus_synthetic_chipdb.py
+            ${CMAKE_CURRENT_SOURCE_DIR}/gen/xilinx_gen.py
+            ${CMAKE_CURRENT_SOURCE_DIR}/constids.inc
+    )
+    add_bba_compile_command(
+        TARGET  nextpnr-himbaechel-xilinx-chipdb
+        OUTPUT  himbaechel/xilinx/chipdb-usplus-synthetic.bin
+        INPUT   ${CMAKE_CURRENT_BINARY_DIR}/chipdb-usplus-synthetic.bba
+        MODE    binary
+    )
+endif()
