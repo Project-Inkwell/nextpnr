@@ -22,13 +22,14 @@ sys.path.insert(0, os.path.join(HERE, "..", "..", ".."))
 from himbaechel_dbgen.chip import BEL_FLAG_GLOBAL, BEL_FLAG_HIDDEN, Chip, PinType, TimingValue
 from xilinx_gen import BelExtraData, PipClass, PipExtraData, SiteInst, TileExtraData
 
-# Inputs per INT_INTF tile: IMUX<n> -> IMUXOUT<n> directly, or
+# Inputs per INT_INTF tile (one per GT input below): IMUX<n> -> IMUXOUT<n> directly, or
 # IMUX<n> -> DELAYWIRE<n> -> IMUXOUT<n>.
-INPUTS = 4
+INPUTS = 5
 
 # The GT's inputs on the INT_INTF_R_TERM_GT tile, IMUXOUT<n> in order: the
-# DRP ones must take the delay, the others keep the direct pip.
-GT_INPUTS = ["DRPADDR0", "DRPDI0", "DRPEN", "TXDATA0"]
+# DRP ones (one of each kind is_gt_drp_input knows) must take the delay, the
+# other keeps the direct pip.
+GT_INPUTS = ["DRPADDR0", "DRPDI0", "DRPEN", "DRPWE", "TXDATA0"]
 
 # x -> tile type, all on row 0; x = 0 is the corner with the constant bels.
 TILES = ["NULL_CORNER", "INT_INTF_L_PCIE4", "INT_INTF_R_PCIE4", "INT_INTF_R_TERM_GT", "INT_INTF_L_IO"]

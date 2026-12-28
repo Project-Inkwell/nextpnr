@@ -1,23 +1,5 @@
-/*
- *  nextpnr -- Next Generation Place and Route
- *
- *  Copyright (C) 2026  nextpnr contributors
- *
- *  Permission to use, copy, modify, and/or distribute this software for any
- *  purpose with or without fee is hereby granted, provided that the above
- *  copyright notice and this permission notice appear in all copies.
- *
- *  THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHOR DISCLAIMS ALL WARRANTIES
- *  WITH REGARD TO THIS SOFTWARE INCLUDING ALL IMPLIED WARRANTIES OF
- *  MERCHANTABILITY AND FITNESS. IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR
- *  ANY SPECIAL, DIRECT, INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES
- *  WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS, WHETHER IN AN
- *  ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF
- *  OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
- *
- */
-
 #include <string>
+#include <vector>
 #include "command.h"
 #include "gtest/gtest.h"
 #include "nextpnr.h"
@@ -34,9 +16,9 @@ USING_NEXTPNR_NAMESPACE
 //
 // On the synthetic chipdb of tests/usplus_synthetic_chipdb.py: in each of
 // INT_INTF_L_PCIE4, INT_INTF_R_PCIE4, INT_INTF_R_TERM_GT and INT_INTF_L_IO,
-// IMUX<n> reaches IMUXOUT<n> directly or through DELAYWIRE<n> (n = 0..3).
-// In INT_INTF_R_TERM_GT, IMUXOUT0..3 feed a GTYE4_CHANNEL's DRPADDR0, DRPDI0,
-// DRPEN and TXDATA0.
+// IMUX<n> reaches IMUXOUT<n> directly or through DELAYWIRE<n> (n = 0..4).
+// In INT_INTF_R_TERM_GT, IMUXOUT0..4 feed a GTYE4_CHANNEL's DRPADDR0, DRPDI0,
+// DRPEN, DRPWE and TXDATA0.
 class XilinxUsplusInputDelayTest : public ::testing::Test
 {
   protected:
@@ -86,6 +68,11 @@ class XilinxUsplusInputDelayTest : public ::testing::Test
         EXPECT_TRUE(ctx->checkPipAvail(out_of_delay)) << tile_type << " DELAYWIRE" << n << " -> IMUXOUT" << n;
     }
 
+    static constexpr int inputs = 5;
+    // The GT's input on IMUXOUT<n>: one DRP input of each kind, then a data input.
+    const std::vector<std::string> gt_inputs = {"DRPADDR0", "DRPDI0", "DRPEN", "DRPWE", "TXDATA0"};
+    static constexpr int gt_drp_inputs = 4;
+
     ArchArgs chipArgs;
     Context *ctx;
 };
@@ -94,7 +81,7 @@ class XilinxUsplusInputDelayTest : public ::testing::Test
 TEST_F(XilinxUsplusInputDelayTest, pcie4_inputs_take_the_delaywire)
 {
     for (const char *tile_type : {"INT_INTF_L_PCIE4", "INT_INTF_R_PCIE4"}) {
-        for (int n = 0; n < 4; n++) {
+        for (int n = 0; n < inputs; n++) {
             PipId p = direct(tile_type, n);
             ASSERT_NE(p, PipId()) << tile_type << " IMUX" << n << " -> IMUXOUT" << n;
             EXPECT_FALSE(ctx->checkPipAvail(p)) << tile_type << " IMUX" << n << " -> IMUXOUT" << n;
@@ -103,25 +90,26 @@ TEST_F(XilinxUsplusInputDelayTest, pcie4_inputs_take_the_delaywire)
     }
 }
 
-// In INT_INTF_R_TERM_GT only the GT's DRP inputs (IMUXOUT0..2) take the
-// DELAYWIRE; its other input (IMUXOUT3, TXDATA0) keeps the direct pip.
+// In INT_INTF_R_TERM_GT only the GT's DRP inputs take the DELAYWIRE, each of
+// DRPADDR, DRPDI, DRPEN and DRPWE; its data input (TXDATA0) keeps the direct pip.
 TEST_F(XilinxUsplusInputDelayTest, term_gt_delays_only_drp_inputs)
 {
-    for (int n = 0; n < 3; n++) {
+    for (int n = 0; n < gt_drp_inputs; n++) {
         PipId p = direct("INT_INTF_R_TERM_GT", n);
-        ASSERT_NE(p, PipId());
-        EXPECT_FALSE(ctx->checkPipAvail(p)) << "DRP input IMUXOUT" << n;
+        ASSERT_NE(p, PipId()) << gt_inputs[n];
+        EXPECT_FALSE(ctx->checkPipAvail(p)) << "DRP input " << gt_inputs[n] << " (IMUXOUT" << n << ")";
         expect_delay_open("INT_INTF_R_TERM_GT", n);
     }
-    PipId txdata = direct("INT_INTF_R_TERM_GT", 3);
+    PipId txdata = direct("INT_INTF_R_TERM_GT", gt_drp_inputs);
     ASSERT_NE(txdata, PipId());
-    EXPECT_TRUE(ctx->checkPipAvail(txdata)) << "non-DRP input IMUXOUT3";
+    EXPECT_TRUE(ctx->checkPipAvail(txdata))
+            << "data input " << gt_inputs[gt_drp_inputs] << " (IMUXOUT" << gt_drp_inputs << ")";
 }
 
 // The rule is for those tile types alone: another INT_INTF tile keeps its direct pips.
 TEST_F(XilinxUsplusInputDelayTest, other_int_intf_tiles_keep_the_direct_pip)
 {
-    for (int n = 0; n < 4; n++) {
+    for (int n = 0; n < inputs; n++) {
         PipId p = direct("INT_INTF_L_IO", n);
         ASSERT_NE(p, PipId());
         EXPECT_TRUE(ctx->checkPipAvail(p)) << "INT_INTF_L_IO IMUX" << n << " -> IMUXOUT" << n;

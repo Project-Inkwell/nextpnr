@@ -121,24 +121,34 @@ endforeach()
 
 # The unit tests' own UltraScale+ chipdb: a few synthetic tiles
 # (tests/usplus_synthetic_chipdb.py), so the xcku3p code paths are tested
-# without the device database.
+# without the device database.  It is built for the test runner alone, next to
+# the real chipdbs in the build tree's share/, and never installed.
 if (BUILD_TESTS)
-    add_bba_produce_command(
-        TARGET  nextpnr-himbaechel-xilinx-bba
+    if (TARGET nextpnr-himbaechel-${uarch}-test)
+        set(XILINX_TEST_TARGET nextpnr-himbaechel-${uarch}-test)
+    else()
+        set(XILINX_TEST_TARGET nextpnr-himbaechel-test)
+    endif()
+    set(XILINX_TEST_CHIPDB_BBA ${CMAKE_CURRENT_BINARY_DIR}/chipdb-usplus-synthetic.bba)
+    set(XILINX_TEST_CHIPDB ${CMAKE_BINARY_DIR}/share/himbaechel/xilinx/chipdb-usplus-synthetic.bin)
+    add_custom_command(
+        OUTPUT  ${XILINX_TEST_CHIPDB_BBA}
         COMMAND ${XilinxChipdb_Python3_EXECUTABLE}
             ${CMAKE_CURRENT_SOURCE_DIR}/tests/usplus_synthetic_chipdb.py
-            --bba ${CMAKE_CURRENT_BINARY_DIR}/chipdb-usplus-synthetic.bba.new
-        OUTPUT
-            ${CMAKE_CURRENT_BINARY_DIR}/chipdb-usplus-synthetic.bba
-        INPUTS
+            --bba ${XILINX_TEST_CHIPDB_BBA}
+        DEPENDS
             ${CMAKE_CURRENT_SOURCE_DIR}/tests/usplus_synthetic_chipdb.py
             ${CMAKE_CURRENT_SOURCE_DIR}/gen/xilinx_gen.py
             ${CMAKE_CURRENT_SOURCE_DIR}/constids.inc
+        VERBATIM
     )
-    add_bba_compile_command(
-        TARGET  nextpnr-himbaechel-xilinx-chipdb
-        OUTPUT  himbaechel/xilinx/chipdb-usplus-synthetic.bin
-        INPUT   ${CMAKE_CURRENT_BINARY_DIR}/chipdb-usplus-synthetic.bba
-        MODE    binary
+    add_custom_command(
+        OUTPUT  ${XILINX_TEST_CHIPDB}
+        COMMAND ${CMAKE_COMMAND} -E make_directory ${CMAKE_BINARY_DIR}/share/himbaechel/xilinx
+        COMMAND bbasm ${BBASM_ENDIAN_FLAG} ${XILINX_TEST_CHIPDB_BBA} ${XILINX_TEST_CHIPDB}
+        DEPENDS bbasm ${XILINX_TEST_CHIPDB_BBA}
+        VERBATIM
     )
+    add_custom_target(nextpnr-himbaechel-xilinx-test-chipdb DEPENDS ${XILINX_TEST_CHIPDB})
+    add_dependencies(${XILINX_TEST_TARGET} nextpnr-himbaechel-xilinx-test-chipdb)
 endif()
