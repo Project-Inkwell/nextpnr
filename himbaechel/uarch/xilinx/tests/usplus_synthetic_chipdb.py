@@ -66,7 +66,7 @@ def int_intf(ch, name, with_gt=False):
         return
     # GTYE4_CHANNEL_X0Y0: site wire <pin> fed from IMUXOUT<n> by a site entrance.
     site_key = 0 << 8
-    bel = tt.create_bel("GTYE4_CHANNEL.GTYE4_CHANNEL", "GTYE4_CHANNEL", z=0)
+    bel = tt.create_bel("GTYE4_CHANNEL.GTYE4_CHANNEL", "GTYE4_CHANNEL_GTYE4_CHANNEL", z=0)
     bel.site = site_key
     bel.extra_data = BelExtraData(name_in_site=ch.strs.id("GTYE4_CHANNEL"))
     for n, pin in enumerate(GT_INPUTS):

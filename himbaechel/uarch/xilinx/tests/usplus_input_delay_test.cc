@@ -74,7 +74,7 @@ class XilinxUsplusInputDelayTest : public ::testing::Test
     static constexpr int gt_drp_inputs = 4;
 
     ArchArgs chipArgs;
-    Context *ctx;
+    Context *ctx = nullptr;
 };
 
 // Every PCIe input takes the DELAYWIRE: the direct pip is refused, the delay is open.

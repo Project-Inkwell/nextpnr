@@ -140,6 +140,8 @@ if (BUILD_TESTS)
             ${CMAKE_CURRENT_SOURCE_DIR}/tests/usplus_synthetic_chipdb.py
             ${CMAKE_CURRENT_SOURCE_DIR}/gen/xilinx_gen.py
             ${CMAKE_CURRENT_SOURCE_DIR}/constids.inc
+            ${CMAKE_SOURCE_DIR}/himbaechel/himbaechel_dbgen/chip.py
+            ${CMAKE_SOURCE_DIR}/himbaechel/himbaechel_dbgen/bba.py
         VERBATIM
     )
     add_custom_command(
