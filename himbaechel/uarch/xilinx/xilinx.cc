@@ -177,6 +177,11 @@ void XilinxImpl::init_database(Arch *arch)
     }
     chipdb_die = die;
     arch->load_chipdb(stringf("xilinx/chipdb-%s.bin", die.c_str()));
+    // --chipdb overrides the filename. A matching package and speed grade
+    // alone cannot establish that the routing graph belongs to this die.
+    if (boost::starts_with(die, "xcku") && die != arch->chip_info->name.get())
+        log_error("Device %s requires a %s chipdb, but the loaded chipdb is for %s.\n",
+                  args.device.c_str(), die.c_str(), arch->chip_info->name.get());
     std::string package = match[2].str();
     // A bare die name carries no package, and set_package("") is not the
     // same as not setting one; a design that needs PACKAGE_PIN constraints
@@ -405,12 +410,31 @@ void XilinxImpl::update_bram_bel(BelId bel, CellInfo *cell)
         tts.bts = std::make_unique<BRAMTileStatus>();
     Loc loc = ctx->getBelLocation(bel);
     int z = loc.z;
-    bool is_site_variant_bel = z >= 12;
-    if (is_site_variant_bel) {
-        // A bel imported by a non-primary site variant (given a fresh unique z
-        // by the chipdb generator) is the same physical hardware as its
-        // primary twin: fold it into the primary slot so the BRAM tile status
-        // keeps its compact z-indexed layout.
+    // UltraScale+ BRAM tiles number their bels differently from 7-series
+    // (RAMB18E2_U sits at z=8, colliding with 7-series BEL_RAMFIFO18_L=8):
+    // always map UltraScale+ BRAM/FIFO bels by name onto the compact slots.
+    if (type.in(id_RAMBFIFO18E2_RAMBFIFO18E2, id_RAMBFIFO36E2_RAMBFIFO36E2, id_RAMB36E2_RAMB36E2,
+                id_RAMB18E2_RAMB18E2, id_FIFO36E2_FIFO36E2, id_FIFO18E2_FIFO18E2)) {
+        const std::string name = bel_name_in_site(bel).str(ctx);
+        if (name == "RAMB18E2_L")
+            z = BEL_RAM18_L;
+        else if (name == "RAMB18E2_U")
+            z = BEL_RAM18_U;
+        else if (name == "RAMB36E2")
+            z = BEL_RAM36;
+        else if (name == "FIFO36E2")
+            z = BEL_FIFO36;
+        else if (name == "BELI_FIFO18E2_FIFO18E2")
+            z = BEL_FIFO18_L;
+        else if (name == "RAMBFIFO18" || type == id_RAMBFIFO18E2_RAMBFIFO18E2)
+            z = BEL_RAMFIFO18_L;
+        else if (name == "RAMBFIFO36E2" || type == id_RAMBFIFO36E2_RAMBFIFO36E2)
+            z = BEL_RAMFIFO36;
+        else
+            NPNR_ASSERT_FALSE("unknown UltraScale+ BRAM bel name");
+    } else if (z >= 12) {
+        // A 7-series bel imported by a non-primary site variant: fold onto its
+        // primary twin so BRAMTileStatus keeps its compact z-indexed layout.
         bool found = false;
         for (auto other : ctx->getBelsByTile(loc.x, loc.y)) {
             bool is_other_bel_of_same_type = other != bel && ctx->getBelType(other) == type;
@@ -425,15 +449,6 @@ void XilinxImpl::update_bram_bel(BelId bel, CellInfo *cell)
             z = oz;
             found = true;
             break;
-        }
-        // An UltraScale+ block RAM bel of a variant with no twin of its type
-        // outside the variants (the RAMB18E2 of a RAMBFIFO18 site's RAMB180):
-        // its slot by its name, the half it is.
-        if (!found) {
-            const std::string name = bel_name_in_site(bel).str(ctx);
-            const bool lower_18 = name == "RAMB18E2_L", upper_18 = name == "RAMB18E2_U", whole_36 = name == "RAMB36E2";
-            z = lower_18 ? BEL_RAM18_L : upper_18 ? BEL_RAM18_U : BEL_RAM36;
-            found = lower_18 || upper_18 || whole_36;
         }
         NPNR_ASSERT(found);
     }
@@ -1389,6 +1404,14 @@ void XilinxImpl::configurePlacerStatic(PlacerStaticCfg &cfg)
         comb.bel_area[id_RAMB18E1_RAMB18E1] = StaticRect(1.0f, 3.0f);
         comb.cell_area[id_RAMB36E1_RAMB36E1] = StaticRect(1.0f, 6.0f);
         comb.bel_area[id_RAMB36E1_RAMB36E1] = StaticRect(0.0f, 0.0f);
+        comb.cell_area[id_RAMB18E2_RAMB18E2] = StaticRect(1.0f, 3.0f);
+        comb.bel_area[id_RAMB18E2_RAMB18E2] = StaticRect(1.0f, 3.0f);
+        comb.cell_area[id_RAMB36E2_RAMB36E2] = StaticRect(1.0f, 6.0f);
+        comb.bel_area[id_RAMB36E2_RAMB36E2] = StaticRect(0.0f, 0.0f);
+        comb.cell_area[id_FIFO18E2_FIFO18E2] = StaticRect(1.0f, 3.0f);
+        comb.bel_area[id_FIFO18E2_FIFO18E2] = StaticRect(0.0f, 0.0f);
+        comb.cell_area[id_FIFO36E2_FIFO36E2] = StaticRect(1.0f, 6.0f);
+        comb.bel_area[id_FIFO36E2_FIFO36E2] = StaticRect(0.0f, 0.0f);
         comb.cell_area[ctx->id("BEL_URAM288")] = StaticRect(1.0f, 3.0f);
         comb.bel_area[ctx->id("BEL_URAM288")] = StaticRect(1.0f, 3.0f);
         comb.spacer_rect = StaticRect(1.0f, 3.0f);
@@ -2150,6 +2173,14 @@ void XilinxImpl::assign_cell_tags()
                 ct.carry.x_sigs[i] = nullptr;
             }
             ct.carry.x_sigs[0] = ci->getPort(id_AX);
+        } else if (ci->type == id_ISERDESE3 && str_or_default(ci->attrs, id_X_ORIG_TYPE, "") == "IDDRE1") {
+            // pack_xcup_ddr folded any input inverters into these two parameters.
+            // The timing variant already contains the effective edges on CLK and CLK_B.
+            bool opposite = str_or_default(ci->params, id_DDR_CLK_EDGE, "OPPOSITE_EDGE") == "OPPOSITE_EDGE";
+            int inv_c = int_or_default(ci->params, id_IS_CLK_INVERTED, 0);
+            int inv_cb = int_or_default(ci->params, ctx->id("IS_CLK_B_INVERTED"), 0);
+            IdString variant = ctx->idf("IDDRE1_%s_%d%d", opposite ? "OPPOSITE" : "SAME", inv_c, inv_cb);
+            ci->timing_index = ctx->get_cell_timing_idx(variant);
         } else if (ci->type.in(id_RAMB18E1_RAMB18E1, id_RAMB36E1_RAMB36E1, id_RAMB18E2_RAMB18E2,
                                id_RAMB36E2_RAMB36E2)) {
             // Simple dual port is the full width on one port: 36 bits on an 18K, 72 on a 36K. The

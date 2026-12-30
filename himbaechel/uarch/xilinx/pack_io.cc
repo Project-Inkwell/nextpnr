@@ -19,6 +19,7 @@
 
 #include <algorithm>
 #include <boost/algorithm/string.hpp>
+#include <cmath>
 #include <queue>
 #include <unordered_set>
 #include "design_utils.h"
@@ -1397,9 +1398,730 @@ void XC7Packer::fold_inverter(CellInfo *cell, std::string port)
     }
 }
 
+// The E1 DDR registers use the SERDES BELs without a divided clock.
+// Normalize all of them before following any delay or pad connections.
+static void pack_xcup_ddr(XC7Packer &packer)
+{
+    Context *ctx = packer.ctx;
+    std::vector<CellInfo *> regs;
+    for (auto &cell : ctx->cells)
+        if (cell.second->type.in(id_IDDRE1, id_ODDRE1))
+            regs.push_back(cell.second.get());
+    for (auto *ci : regs) {
+        ci->attrs[id_X_ORIG_TYPE] = ci->type.str(ctx);
+        packer.fold_inverter(ci, "C");
+        ci->renamePort(id_C, id_CLK);
+        ci->params[id_IS_CLK_INVERTED] = int_or_default(ci->params, id_IS_C_INVERTED, 0);
+        ci->params[id_DATA_WIDTH] = 8;
+        if (ci->type == id_IDDRE1) {
+            const auto edge = str_or_default(ci->params, id_DDR_CLK_EDGE, "OPPOSITE_EDGE");
+            if (edge != "OPPOSITE_EDGE" && edge != "SAME_EDGE" && edge != "SAME_EDGE_PIPELINED")
+                log_error("Invalid DDR_CLK_EDGE on '%s'.\n", ctx->nameOf(ci));
+            packer.fold_inverter(ci, "CB");
+            ci->renamePort(id_CB, id_CLK_B);
+            ci->renamePort(id_R, id_RST);
+            ci->renamePort(id_Q1, id_Q0);
+            ci->renamePort(id_Q2, id_Q1);
+            ci->params[ctx->id("IS_CLK_B_INVERTED")] = int_or_default(ci->params, ctx->id("IS_CB_INVERTED"), 0);
+            ci->params[ctx->id("IDDR_MODE")] = std::string("TRUE");
+            ci->type = id_ISERDESE3;
+        } else {
+            // ODDR mode samples the first bit of each four-bit half.
+            for (IdString pin : {id_D1, id_D2}) {
+                if (!int_or_default(ci->params, ctx->idf("IS_%s_INVERTED", pin.c_str(ctx)), 0))
+                    continue;
+                NetInfo *inv = packer.invert_net(ci->getPort(pin));
+                ci->disconnectPort(pin);
+                ci->connectPort(pin, inv);
+            }
+            ci->renamePort(id_SR, id_RST);
+            ci->renamePort(id_Q, id_OQ);
+            ci->renamePort(id_D1, ctx->id("D0"));
+            ci->renamePort(id_D2, id_D4);
+            ci->params[id_INIT] = int_or_default(ci->params, ctx->id("SRVAL"), 0);
+            ci->params[id_ODDR_MODE] = std::string("TRUE");
+            ci->params[id_OSERDES_T_BYPASS] = std::string("TRUE");
+            ci->type = id_OSERDESE3;
+        }
+    }
+    packer.flush_cells();
+}
+
+// The forward and return wires form a single dedicated chain. IDELAY
+// feeds ODELAY in the same site, ODELAY feeds the preceding site's
+// IDELAY. Neither connection can leave the 13-slice byte.
+static void pack_xcup_delay_cascades(Context *ctx, const std::vector<CellInfo *> &masters, pool<IdString> &slaves)
+{
+    const IdString cascade = ctx->id("CASCADE");
+    const IdString out = ctx->id("CASC_OUT"), in = ctx->id("CASC_IN"), ret = ctx->id("CASC_RETURN");
+    for (CellInfo *master : masters) {
+        if (!master->attrs.count(id_LOC))
+            log_error("Fabric-driven cascade master '%s' needs a BITSLICE_RX_TX LOC.\n", ctx->nameOf(master));
+        const auto loc = master->attrs.at(id_LOC).as_string();
+        const std::string prefix = "BITSLICE_RX_TX_X0Y";
+        if (!boost::starts_with(loc, prefix) || loc.size() == prefix.size() ||
+            loc.find_first_not_of("0123456789", prefix.size()) != std::string::npos)
+            log_error("Invalid cascade master LOC '%s' on '%s'.\n", loc.c_str(), ctx->nameOf(master));
+        int y = std::stoi(loc.substr(prefix.size()));
+        CellInfo *stage = master;
+        while (true) {
+            NetInfo *fwd = stage->getPort(out);
+            if (!fwd || fwd->users.entries() != 1)
+                log_error("CASC_OUT on '%s' must drive a single delay slave.\n", ctx->nameOf(stage));
+            auto &sink = *fwd->users.begin();
+            auto *next = sink.cell;
+            bool tx = stage->type == id_ODELAYE3;
+            if (sink.port != in || next->type != (tx ? id_IDELAYE3 : id_ODELAYE3) || !slaves.erase(next->name))
+                log_error("CASC_OUT on '%s' must drive %s.CASC_IN in slave mode.\n", ctx->nameOf(stage),
+                          tx ? "IDELAYE3" : "ODELAYE3");
+            auto *back = next->getPort(id_DATAOUT);
+            if (!back || back->users.entries() != 1 || back != stage->getPort(ret))
+                log_error("DATAOUT on '%s' must return exclusively to CASC_RETURN on '%s'.\n", ctx->nameOf(next),
+                          ctx->nameOf(stage));
+            if (tx) {
+                if (y % 13 == 0)
+                    log_error("Delay cascade from '%s' crosses a byte boundary at '%s'.\n", ctx->nameOf(master),
+                              ctx->nameOf(stage));
+                --y;
+            }
+            const auto required = prefix + std::to_string(y);
+            if (next->attrs.count(id_LOC) && next->attrs.at(id_LOC).as_string() != required)
+                log_error("Delay cascade requires '%s' at %s.\n", ctx->nameOf(next), required.c_str());
+            next->attrs[id_LOC] = required;
+            if (next->type == id_ODELAYE3) {
+                // A slave consumes the TX datapath even though its input
+                // comes from the IDELAY cascade instead of ODATAIN.
+                auto *os = ctx->createCell(ctx->idf("%s$OSERDES_BYPASS", ctx->nameOf(next)), id_OSERDESE3);
+                os->attrs[ctx->id("X_OSERDES_BYPASS")] = 1;
+                os->attrs[id_LOC] = required;
+            }
+            if (str_or_default(next->params, cascade, "NONE") == "SLAVE_END")
+                break;
+            stage = next;
+        }
+    }
+    if (!slaves.empty())
+        log_error("Delay slave '%s' has no cascade master.\n", slaves.begin()->c_str(ctx));
+}
+
+// Check the common component and native delay attributes. Return the
+// normalized reference frequency for TIME, or an empty string for COUNT.
+static std::string check_xcup_delay(Context *ctx, CellInfo *ci, const std::string &prefix = "")
+{
+    auto fmt = str_or_default(ci->params, ctx->id(prefix + "DELAY_FORMAT"), "TIME");
+    if (fmt != "COUNT" && fmt != "TIME")
+        log_error("Invalid DELAY_FORMAT on '%s'.\n", ctx->nameOf(ci));
+    auto mode = str_or_default(ci->params, ctx->id(prefix + "DELAY_TYPE"), "FIXED");
+    if (mode != "FIXED" && mode != "VARIABLE" && mode != "VAR_LOAD")
+        log_error("Invalid DELAY_TYPE on '%s'.\n", ctx->nameOf(ci));
+    auto update = str_or_default(ci->params, ctx->id(prefix + "UPDATE_MODE"), "ASYNC");
+    if (update != "ASYNC" && update != "SYNC" && update != "MANUAL")
+        log_error("Invalid UPDATE_MODE on '%s'.\n", ctx->nameOf(ci));
+    int val = int_or_default(ci->params, ctx->id(prefix + "DELAY_VALUE"), 0);
+    if (fmt == "COUNT") {
+        if (val < 0 || val > 511)
+            log_error("DELAY_VALUE on '%s' must be in 0..511.\n", ctx->nameOf(ci));
+    } else {
+        double refclk = 300.0;
+        auto it = ci->params.find(ctx->id(prefix + "REFCLK_FREQUENCY"));
+        if (it != ci->params.end()) {
+            if (it->second.is_string) {
+                try {
+                    const auto &s = it->second.as_string();
+                    size_t end;
+                    refclk = std::stod(s, &end);
+                    if (end != s.size())
+                        refclk = -1.0;
+                } catch (...) {
+                    refclk = -1.0;
+                }
+            } else {
+                refclk = double(it->second.as_int64());
+            }
+        }
+        if (!std::isfinite(refclk) || refclk < 300.0 || refclk > 800.0)
+            log_error("TIME-mode REFCLK_FREQUENCY on '%s' must be in 300..800 MHz.\n", ctx->nameOf(ci));
+        if (val < 0 || val > 1100)
+            log_error("TIME-mode DELAY_VALUE on '%s' must be in 0..1100 ps.\n", ctx->nameOf(ci));
+        auto freq = stringf("%.6f", refclk);
+        ci->params[ctx->id(prefix + "REFCLK_FREQUENCY")] = freq;
+        return freq;
+    }
+    return {};
+}
+
+// The four lane control buses (two on the tristate slice) are fixed
+// connections. Check the logical bits even where there is no physical pin.
+static void absorb_xcup_control_bus(Context *ctx, CellInfo *slice, CellInfo *ctrl, const std::string &side,
+                                    const std::string &suffix)
+{
+    for (bool input : {true, false}) {
+        for (int bit = 0; bit < 40; ++bit) {
+            IdString tp = ctx->idf("%sBIT_CTRL_%s[%d]", side.c_str(), input ? "IN" : "OUT", bit);
+            IdString cp = ctx->idf("%sBIT_CTRL_%s%s[%d]", side.empty() ? "TX_" : side.c_str(),
+                                   input ? "OUT" : "IN", suffix.c_str(), bit);
+            NetInfo *n = slice->getPort(tp);
+            if (!n || ctrl->getPort(cp) != n || n->users.entries() != 1 ||
+                n->driver.cell != (input ? ctrl : slice) || n->driver.port != (input ? cp : tp))
+                log_error("Expected exclusive connection between %s.%s and %s.%s.\n", ctx->nameOf(slice),
+                          tp.c_str(ctx), ctx->nameOf(ctrl), cp.c_str(ctx));
+            IdString name = n->name;
+            slice->disconnectPort(tp);
+            ctrl->disconnectPort(cp);
+            ctx->nets.erase(name);
+        }
+    }
+}
+
+static void check_xcup_native_mode(Context *ctx, CellInfo *slice, CellInfo *ctrl)
+{
+    const bool both = slice->type == id_RXTX_BITSLICE;
+    auto div = str_or_default(ctrl->params, ctx->id("DIV_MODE"), "DIV2");
+    auto check_side = [&](const std::string &prefix) {
+        int width = int_or_default(slice->params, ctx->id(prefix + "DATA_WIDTH"), 8);
+        if (!((width == 8 && div == "DIV4") || (width == 4 && div == "DIV2")))
+            log_error("Native bit slice '%s' requires DATA_WIDTH=8 with DIV4 or DATA_WIDTH=4 with DIV2.\n",
+                      ctx->nameOf(slice));
+        check_xcup_delay(ctx, slice, prefix);
+        auto *clk = slice->getPort(ctx->id(prefix + "CLK"));
+        if (!clk || clk->constant_value != IdString())
+            log_error("Native bit slice '%s' needs a live %sCLK.\n", ctx->nameOf(slice), prefix.c_str());
+    };
+    auto require = [&](const char *name, const char *def, const char *value) {
+        if (str_or_default(slice->params, ctx->id(name), def) != value)
+            log_error("Native bit slice '%s' requires %s=%s.\n", ctx->nameOf(slice), name, value);
+    };
+    if (slice->type != id_RX_BITSLICE) {
+        check_side(both ? "TX_" : "");
+        require("ENABLE_PRE_EMPHASIS", "FALSE", "FALSE");
+        require("NATIVE_ODELAY_BYPASS", "FALSE", "FALSE");
+        require(both ? "TX_OUTPUT_PHASE_90" : "OUTPUT_PHASE_90", "FALSE", "FALSE");
+    }
+    if (slice->type.in(id_RX_BITSLICE, id_RXTX_BITSLICE)) {
+        check_side(both ? "RX_" : "");
+        require(both ? "RX_DATA_TYPE" : "DATA_TYPE", "DATA", "DATA");
+        auto sync = str_or_default(slice->params, ctx->id("FIFO_SYNC_MODE"), "FALSE");
+        if (sync != "TRUE" && sync != "FALSE")
+            log_error("Invalid FIFO_SYNC_MODE on '%s'.\n", ctx->nameOf(slice));
+        if (!both) {
+            require("UPDATE_MODE_EXT", "ASYNC", "ASYNC");
+            if (int_or_default(slice->params, ctx->id("DELAY_VALUE_EXT"), 0) != 0)
+                log_error("RX_BITSLICE '%s' requires DELAY_VALUE_EXT=0 without cascade.\n", ctx->nameOf(slice));
+        }
+        require(both ? "LOOPBACK" : "CASCADE", "FALSE", "FALSE");
+        auto *rdclk = slice->getPort(ctx->id("FIFO_RD_CLK"));
+        if (!rdclk || rdclk->constant_value != IdString())
+            log_error("Native bit slice '%s' needs a live FIFO_RD_CLK.\n", ctx->nameOf(slice));
+    }
+
+    if (both) {
+        // AVAL-180 and AVAL-159. Only COUNT allows independent delay values.
+        auto rx = str_or_default(slice->params, ctx->id("RX_DELAY_FORMAT"), "TIME");
+        auto tx = str_or_default(slice->params, ctx->id("TX_DELAY_FORMAT"), "TIME");
+        if (rx != tx)
+            log_error("RXTX_BITSLICE '%s' requires matching RX and TX delay formats.\n", ctx->nameOf(slice));
+        if (rx == "TIME" && int_or_default(slice->params, ctx->id("RX_DELAY_VALUE"), 0) !=
+                                    int_or_default(slice->params, ctx->id("TX_DELAY_VALUE"), 0))
+            log_error("RXTX_BITSLICE '%s' requires matching RX and TX TIME delay values.\n", ctx->nameOf(slice));
+    }
+}
+
+static void pack_xcup_native_bitslice(Context *ctx, CellInfo *slice)
+{
+    const auto &loc = slice->attrs.at(id_LOC).as_string();
+    int y = std::stoi(loc.substr(loc.rfind('Y') + 1));
+    int nibble = 2 * (y / 13) + (y % 13 >= 6);
+    int lane = y % 13 - (nibble % 2) * 6;
+    auto *seed = slice->getPort(ctx->id("TX_BIT_CTRL_IN[0]"));
+    CellInfo *ctrl = seed ? seed->driver.cell : nullptr;
+    if (!ctrl || ctrl->type != ctx->id("BITSLICE_CONTROL"))
+        log_error("Native bit slice '%s' needs a BITSLICE_CONTROL.\n", ctx->nameOf(slice));
+    std::string required = "BITSLICE_CONTROL_X0Y" + std::to_string(nibble);
+    if (ctrl->attrs.count(id_LOC) && ctrl->attrs.at(id_LOC).as_string() != required)
+        log_error("Native bit slice '%s' requires controller '%s' at %s.\n", ctx->nameOf(slice), ctx->nameOf(ctrl),
+                  required.c_str());
+    ctrl->attrs[id_LOC] = required;
+    ctrl->attrs[ctx->id("X_NATIVE_CONTROL")] = nibble;
+
+    check_xcup_native_mode(ctx, slice, ctrl);
+    for (auto side : {"RX_", "TX_"})
+        absorb_xcup_control_bus(ctx, slice, ctrl, side, std::to_string(lane));
+    if (slice->type == id_RX_BITSLICE)
+        return;
+
+    auto mode = str_or_default(slice->params, ctx->id("TBYTE_CTL"), "TBYTE_IN");
+    NetInfo *byte = slice->getPort(ctx->id("TBYTE_IN"));
+    if (mode == "T") {
+        if (byte && byte->constant_value == IdString())
+            log_error("Unexpected TBYTE_IN on '%s' in T mode.\n", ctx->nameOf(slice));
+        return;
+    }
+    CellInfo *tri = byte ? byte->driver.cell : nullptr;
+    if (mode != "TBYTE_IN" || !tri || tri->type != id_TX_BITSLICE_TRI || byte->driver.port != ctx->id("TRI_OUT"))
+        log_error("Native transmitter '%s' requires TBYTE_CTL=T or a TX_BITSLICE_TRI driver.\n", ctx->nameOf(slice));
+    auto *bus = tri->getPort(ctx->id("BIT_CTRL_IN[0]"));
+    if (!bus || bus->driver.cell != ctrl)
+        log_error("Native transmitter '%s' and its tristate driver must share a controller.\n", ctx->nameOf(slice));
+}
+
+static void pack_xcup_tristate(Context *ctx, CellInfo *tri)
+{
+    auto *net = tri->getPort(ctx->id("BIT_CTRL_IN[0]"));
+    auto *ctrl = net ? net->driver.cell : nullptr;
+    if (!ctrl || ctrl->type != ctx->id("BITSLICE_CONTROL") || !ctrl->attrs.count(ctx->id("X_NATIVE_CONTROL")))
+        log_error("TX_BITSLICE_TRI '%s' requires an active native controller.\n", ctx->nameOf(tri));
+    auto *output = tri->getPort(ctx->id("TRI_OUT"));
+    if (!output || output->users.empty())
+        log_error("TX_BITSLICE_TRI '%s' requires at least one transmitter.\n", ctx->nameOf(tri));
+    for (auto &user : output->users)
+        if (!user.cell->type.in(id_TX_BITSLICE, id_RXTX_BITSLICE) || user.port != ctx->id("TBYTE_IN"))
+            log_error("TX_BITSLICE_TRI '%s' must drive only TBYTE_IN pins.\n", ctx->nameOf(tri));
+    int n = ctrl->attrs.at(ctx->id("X_NATIVE_CONTROL")).as_int64();
+    std::string loc = "BITSLICE_TX_X0Y" + std::to_string(n);
+    if (tri->attrs.count(id_LOC) && tri->attrs.at(id_LOC).as_string() != loc)
+        log_error("TX_BITSLICE_TRI '%s' requires %s.\n", ctx->nameOf(tri), loc.c_str());
+    tri->attrs[id_LOC] = loc;
+    check_xcup_native_mode(ctx, tri, ctrl);
+    absorb_xcup_control_bus(ctx, tri, ctrl, "", "_TRI");
+    tri->type = ctx->id("TRISTATE_TX_BITSLICE");
+}
+
+static void pack_xcup_native_control(Context *ctx, CellInfo *ctrl)
+{
+    if (!ctrl->attrs.count(ctx->id("X_NATIVE_CONTROL")))
+        log_error("BITSLICE_CONTROL '%s' has no associated native bit slice.\n", ctx->nameOf(ctrl));
+    for (auto &p : ctrl->ports)
+        if (p.second.net && p.first.str(ctx).find("BIT_CTRL_") != std::string::npos)
+            log_error("Unpaired native control bus on %s.%s.\n", ctx->nameOf(ctrl), p.first.c_str(ctx));
+    auto *clk = ctrl->getPort(ctx->id("PLL_CLK"));
+    auto *pll = clk ? clk->driver.cell : nullptr;
+    if (!pll || pll->type != id_PLL_PLL_TOP || clk->driver.port != ctx->id("CLKOUTPHY") ||
+        str_or_default(pll->params, ctx->id("CLKOUTPHY_MODE"), "VCO_2X") != "VCO_2X")
+        log_error("BITSLICE_CONTROL '%s' needs PLLE4.CLKOUTPHY in VCO_2X mode.\n", ctx->nameOf(ctrl));
+    auto *riu = ctrl->getPort(ctx->id("RIU_CLK"));
+    if (!riu || riu->constant_value != IdString())
+        log_error("BITSLICE_CONTROL '%s' needs a live RIU_CLK.\n", ctx->nameOf(ctrl));
+    auto require = [&](const char *name, const char *value) {
+        if (str_or_default(ctrl->params, ctx->id(name), value) != value)
+            log_error("BITSLICE_CONTROL '%s' requires %s=%s.\n", ctx->nameOf(ctrl), name, value);
+    };
+    require("CTRL_CLK", "EXTERNAL");
+    require("REFCLK_SRC", "PLLCLK");
+    require("EN_CLK_TO_EXT_NORTH", "DISABLE");
+    require("EN_CLK_TO_EXT_SOUTH", "DISABLE");
+    require("EN_OTHER_NCLK", "FALSE");
+    require("EN_OTHER_PCLK", "FALSE");
+    require("SERIAL_MODE", "FALSE");
+    int rounding = int_or_default(ctrl->params, ctx->id("ROUNDING_FACTOR"), 16);
+    if (rounding < 2 || rounding > 128 || (rounding & (rounding - 1)))
+        log_error("Invalid ROUNDING_FACTOR on '%s'.\n", ctx->nameOf(ctrl));
+    if (int_or_default(ctrl->params, ctx->id("READ_IDLE_COUNT"), 0) != 0)
+        log_error("Unsupported READ_IDLE_COUNT on '%s'.\n", ctx->nameOf(ctrl));
+    ctrl->type = id_BITSLICE_CONTROL_BEL;
+}
+
+// The HPIO pad and its component-mode bit slice have matching X/Y
+// coordinates. Propagate that constraint across the dedicated data wires.
+static void pack_xcup_iologic(XC7Packer &packer)
+{
+    Context *ctx = packer.ctx;
+    XilinxImpl *uarch = packer.uarch;
+    auto constrain = [&](CellInfo *ci, CellInfo *io) {
+        if (!io || io->bel == BelId() || !boost::starts_with(ctx->get_tile_type(io->bel.tile).str(ctx), "HPIO"))
+            log_error("'%s' requires a placed HPIO buffer.\n", ctx->nameOf(ci));
+        auto site = uarch->get_site_name(uarch->get_bel_site(io->bel)).str(ctx);
+        std::string loc = "BITSLICE_RX_TX" + site.substr(site.rfind("_X"));
+        if (ci->attrs.count(id_LOC) && ci->attrs.at(id_LOC).as_string() != loc)
+            log_error("LOC on '%s' conflicts with %s, which requires %s.\n", ctx->nameOf(ci), site.c_str(), loc.c_str());
+        ci->attrs[id_LOC] = loc;
+    };
+    auto driver = [](NetInfo *n) -> CellInfo * { return n ? n->driver.cell : nullptr; };
+    auto bus = [&](CellInfo *ci, const char *name, int width) {
+        for (int i = 0; i < width; ++i) {
+            IdString p = ctx->idf("%s[%d]", name, i);
+            if (ci->ports.count(p))
+                ci->renamePort(p, ctx->idf("%s%d", name, i));
+        }
+    };
+    std::vector<CellInfo *> native_controls, tristates;
+    for (auto &cell : ctx->cells) {
+        CellInfo *ci = cell.second.get();
+        if (ci->type.in(id_TX_BITSLICE, id_RX_BITSLICE, id_RXTX_BITSLICE)) {
+            const bool both = ci->type == id_RXTX_BITSLICE;
+            if (ci->type != id_TX_BITSLICE) {
+                auto *input = driver(ci->getPort(ctx->id("DATAIN")));
+                if (!input || input->type != id_IOB_IBUFCTRL)
+                    log_error("Native receiver '%s' needs an HPIO input buffer.\n", ctx->nameOf(ci));
+                constrain(ci, input);
+                bus(ci, "Q", 8);
+                bus(ci, both ? "RX_CNTVALUEIN" : "CNTVALUEIN", 9);
+                bus(ci, both ? "RX_CNTVALUEOUT" : "CNTVALUEOUT", 9);
+            }
+            if (ci->type != id_RX_BITSLICE) {
+                auto *data = ci->getPort(id_O);
+                if (!data || data->users.entries() != 1 || (*data->users.begin()).cell->type != id_IOB_OUTBUF ||
+                    (*data->users.begin()).port != id_I)
+                    log_error("Native transmitter '%s' needs a single HPIO output buffer.\n", ctx->nameOf(ci));
+                auto *out = (*data->users.begin()).cell;
+                constrain(ci, out);
+                bool tbyte = str_or_default(ci->params, ctx->id("TBYTE_CTL"), "TBYTE_IN") == "TBYTE_IN";
+                auto *tristate = ci->getPort(id_T_OUT);
+                if ((both || tbyte || tristate) &&
+                    (!tristate || tristate != out->getPort(id_TRI) || tristate->users.entries() != 1))
+                    log_error("Native transmitter '%s' requires T_OUT to drive the same buffer as O.\n", ctx->nameOf(ci));
+                bus(ci, "D", 8);
+                bus(ci, both ? "TX_CNTVALUEIN" : "CNTVALUEIN", 9);
+                bus(ci, both ? "TX_CNTVALUEOUT" : "CNTVALUEOUT", 9);
+            }
+            pack_xcup_native_bitslice(ctx, ci);
+        } else if (ci->type == ctx->id("BITSLICE_CONTROL")) {
+            native_controls.push_back(ci);
+        } else if (ci->type == id_TX_BITSLICE_TRI) {
+            tristates.push_back(ci);
+        }
+    }
+    for (auto *tri : tristates) {
+        pack_xcup_tristate(ctx, tri);
+        bus(tri, "CNTVALUEIN", 9);
+        bus(tri, "CNTVALUEOUT", 9);
+    }
+    dict<int, CellInfo *> nibbles;
+    for (auto *ctrl : native_controls) {
+        pack_xcup_native_control(ctx, ctrl);
+        int n = ctrl->attrs.at(ctx->id("X_NATIVE_CONTROL")).as_int64();
+        if (nibbles.count(n))
+            log_error("Multiple native controllers in nibble %d.\n", n);
+        nibbles[n] = ctrl;
+        bus(ctrl, "RIU_ADDR", 6);
+        bus(ctrl, "RIU_RD_DATA", 16);
+        bus(ctrl, "RIU_WR_DATA", 16);
+        bus(ctrl, "TBYTE_IN", 4);
+    }
+    // One RIU write interface per byte. The lower nibble takes these
+    // fixed wires from the upper nibble. Route the shared sink only once
+    // so GND replication cannot assign different drivers to that wire.
+    for (auto &entry : nibbles) {
+        if ((entry.first & 1) || !nibbles.count(entry.first + 1))
+            continue;
+        auto *lower = entry.second, *upper = nibbles.at(entry.first + 1);
+        for (auto &port : lower->ports) {
+            const auto &name = port.first.str(ctx);
+            if (!boost::starts_with(name, "RIU_ADDR") && !boost::starts_with(name, "RIU_WR_"))
+                continue;
+            auto *net = upper->getPort(port.first);
+            if (!port.second.net || !net)
+                continue;
+            if (net != port.second.net)
+                log_error("Native controllers '%s' and '%s' must share %s.\n", ctx->nameOf(lower), ctx->nameOf(upper),
+                          name.c_str());
+            lower->disconnectPort(port.first);
+        }
+    }
+    // The D input of ISERDES is physically the output of IDELAY. Even
+    // a direct pad connection reserves that path in bypass mode.
+    std::vector<CellInfo *> direct_rx;
+    // Likewise, fabric data into ODELAY passes through OSERDES in bypass mode.
+    std::vector<CellInfo *> direct_tx;
+    for (auto &cell : ctx->cells) {
+        CellInfo *ci = cell.second.get();
+        if (ci->type == id_ISERDESE3) {
+            CellInfo *io = driver(ci->getPort(id_D));
+            if (io && io->type == id_IOB_IBUFCTRL)
+                direct_rx.push_back(ci);
+        } else if (ci->type == id_ODELAYE3) {
+            auto cascade = str_or_default(ci->params, ctx->id("CASCADE"), "NONE");
+            if (cascade == "SLAVE_MIDDLE" || cascade == "SLAVE_END")
+                continue;
+            NetInfo *odin = ci->getPort(id_ODATAIN);
+            CellInfo *src = driver(odin);
+            if (odin && (!src || src->type != id_OSERDESE3 || odin->driver.port != id_OQ))
+                direct_tx.push_back(ci);
+        }
+    }
+    for (auto *ci : direct_rx) {
+        auto *delay = ctx->createCell(ctx->idf("%s$IDELAY_BYPASS", ctx->nameOf(ci)), id_IDELAYE3);
+        delay->attrs[ctx->id("X_IDELAY_BYPASS")] = 1;
+        delay->params[ctx->id("DELAY_FORMAT")] = std::string("COUNT");
+        ci->movePortTo(id_D, delay, id_IDATAIN);
+        auto *data = ctx->createNet(ctx->idf("%s$DATAOUT", ctx->nameOf(delay)));
+        delay->addOutput(id_DATAOUT);
+        delay->connectPort(id_DATAOUT, data);
+        ci->connectPort(id_D, data);
+    }
+    for (auto *ci : direct_tx) {
+        auto *os = ctx->createCell(ctx->idf("%s$OSERDES_BYPASS", ctx->nameOf(ci)), id_OSERDESE3);
+        os->attrs[ctx->id("X_OSERDES_BYPASS")] = 1;
+        ci->movePortTo(id_ODATAIN, os, ctx->id("D0"));
+        auto *oq = ctx->createNet(ctx->idf("%s$OQ", ctx->nameOf(os)));
+        os->addOutput(id_OQ);
+        os->connectPort(id_OQ, oq);
+        ci->connectPort(id_ODATAIN, oq);
+    }
+    std::vector<CellInfo *> cascade_masters;
+    pool<IdString> cascade_slaves;
+    pool<IdString> receiver_delays;
+    std::vector<CellInfo *> time_delays;
+    std::string time_refclk;
+    std::vector<CellInfo *> idelayctrls;
+    for (auto &cell : ctx->cells) {
+        CellInfo *ci = cell.second.get();
+        if (ci->type == id_IDELAYCTRL) {
+            idelayctrls.push_back(ci);
+            continue;
+        }
+        if (!ci->type.in(id_IDELAYE3, id_ODELAYE3, id_ISERDESE3, id_OSERDESE3))
+            continue;
+        if (ci->attrs.count(ctx->id("X_OSERDES_BYPASS")))
+            continue;
+        if (ci->type.in(id_IDELAYE3, id_ODELAYE3)) {
+            auto loopback = str_or_default(ci->params, ctx->id("LOOPBACK"), "FALSE");
+            if (ci->type == id_IDELAYE3) {
+                if (loopback != "FALSE" && loopback != "TRUE")
+                    log_error("Invalid LOOPBACK on '%s'.\n", ctx->nameOf(ci));
+            } else if (loopback != "FALSE") {
+                log_error("LOOPBACK is unsupported on '%s'.\n", ctx->nameOf(ci));
+            }
+            auto freq = check_xcup_delay(ctx, ci);
+            auto mode = str_or_default(ci->params, ctx->id("DELAY_TYPE"), "FIXED");
+            // CLK has no fabric tie-off route. Vivado leaves it unused on
+            // static delays and implements constant-low RST as inverted VCC.
+            NetInfo *clk = ci->getPort(id_CLK);
+            if (mode == "FIXED" && clk && clk->constant_value != IdString())
+                ci->disconnectPort(id_CLK);
+            NetInfo *rst = ci->getPort(id_RST);
+            if (rst && rst->constant_value == id_GND) {
+                ci->disconnectPort(id_RST);
+                packer.tie_port(ci, "RST", true);
+                ci->params[id_IS_RST_INVERTED] = !int_or_default(ci->params, id_IS_RST_INVERTED, 0);
+            }
+            if (!freq.empty()) {
+                // All replicated IDELAYCTRLs use the same physical reference clock.
+                if (!time_refclk.empty() && time_refclk != freq)
+                    log_error("TIME-mode delays '%s' and '%s' require different REFCLK_FREQUENCY values on a shared "
+                              "IDELAYCTRL clock.\n", ctx->nameOf(time_delays.front()), ctx->nameOf(ci));
+                time_refclk = freq;
+                time_delays.push_back(ci);
+            }
+            bus(ci, "CNTVALUEIN", 9);
+            bus(ci, "CNTVALUEOUT", 9);
+            auto cascade = str_or_default(ci->params, ctx->id("CASCADE"), "NONE");
+            bool slave = cascade == "SLAVE_MIDDLE" || cascade == "SLAVE_END";
+            if (!slave && cascade != "NONE" && cascade != "MASTER")
+                log_error("Invalid CASCADE on '%s'.\n", ctx->nameOf(ci));
+            auto unused = [&](IdString pin) {
+                auto *net = ci->getPort(pin);
+                if (net && net->constant_value == IdString())
+                    log_error("Unexpected signal on %s.%s in CASCADE=%s mode.\n", ctx->nameOf(ci), pin.c_str(ctx),
+                              cascade.c_str());
+                ci->disconnectPort(pin);
+            };
+            if (!slave)
+                unused(ctx->id("CASC_IN"));
+            if (cascade == "NONE" || cascade == "SLAVE_END") {
+                unused(ctx->id("CASC_RETURN"));
+                if (ci->getPort(ctx->id("CASC_OUT")))
+                    log_error("Unexpected CASC_OUT on '%s' in CASCADE=%s mode.\n", ctx->nameOf(ci), cascade.c_str());
+            }
+            if (cascade == "MASTER")
+                cascade_masters.push_back(ci);
+            if (slave) {
+                cascade_slaves.insert(ci->name);
+                // Only CASC_IN drives a slave's delay line. DATAOUT feeds
+                // its predecessor's return wire, never an output pad.
+                if (ci->type == id_IDELAYE3) {
+                    unused(id_IDATAIN);
+                    unused(ctx->id("DATAIN"));
+                } else {
+                    unused(id_ODATAIN);
+                }
+                continue;
+            }
+        } else {
+            int width = int_or_default(ci->params, id_DATA_WIDTH, 8);
+            if (width != 4 && width != 8)
+                log_error("DATA_WIDTH on '%s' must be 4 or 8.\n", ctx->nameOf(ci));
+            bus(ci, ci->type == id_ISERDESE3 ? "Q" : "D", 8);
+        }
+        if (ci->type == id_IDELAYE3) {
+            auto src = str_or_default(ci->params, id_DELAY_SRC, "IDATAIN");
+            if (src == "DATAIN") {
+                if (str_or_default(ci->params, ctx->id("LOOPBACK"), "FALSE") == "TRUE")
+                    log_error("LOOPBACK=TRUE on '%s' requires DELAY_SRC=IDATAIN.\n", ctx->nameOf(ci));
+                ci->disconnectPort(id_IDATAIN);
+                if (!ci->getPort(ctx->id("DATAIN")))
+                    log_error("No DATAIN connected on '%s'.\n", ctx->nameOf(ci));
+            } else if (src == "IDATAIN") {
+                ci->disconnectPort(ctx->id("DATAIN"));
+                CellInfo *io = driver(ci->getPort(id_IDATAIN));
+                if (!io || io->type != id_IOB_IBUFCTRL)
+                    log_error("IDATAIN on '%s' must come from an input buffer.\n", ctx->nameOf(ci));
+                constrain(ci, io);
+                if (auto *data = ci->getPort(id_DATAOUT))
+                    for (auto &u : data->users)
+                        if (u.cell->type == id_ISERDESE3 && u.port == id_D)
+                            constrain(u.cell, io);
+            } else {
+                log_error("Invalid DELAY_SRC on '%s'.\n", ctx->nameOf(ci));
+            }
+        } else if (ci->type == id_ISERDESE3) {
+            if (str_or_default(ci->params, ctx->id("FIFO_SYNC_MODE"), "FALSE") != "FALSE")
+                log_error("FIFO_SYNC_MODE is unsupported on '%s'.\n", ctx->nameOf(ci));
+            auto *delay = driver(ci->getPort(id_D));
+            if (!delay || delay->type != id_IDELAYE3 || ci->getPort(id_D)->driver.port != id_DATAOUT)
+                log_error("'%s' requires an HPIO input or IDELAYE3.DATAOUT.\n", ctx->nameOf(ci));
+            if (!receiver_delays.insert(delay->name).second)
+                log_error("'%s' cannot drive multiple receivers in one BITSLICE.\n", ctx->nameOf(delay));
+            if (str_or_default(delay->params, id_DELAY_SRC, "IDATAIN") == "DATAIN") {
+                // A fabric-driven IDELAY has no pad to determine its site.
+                if (ci->attrs.count(id_LOC) && delay->attrs.count(id_LOC) &&
+                    ci->attrs.at(id_LOC).as_string() != delay->attrs.at(id_LOC).as_string())
+                    log_error("'%s' and '%s' must share a BITSLICE site.\n", ctx->nameOf(ci), ctx->nameOf(delay));
+                if (ci->attrs.count(id_LOC))
+                    delay->attrs[id_LOC] = ci->attrs.at(id_LOC);
+                else if (delay->attrs.count(id_LOC))
+                    ci->attrs[id_LOC] = delay->attrs.at(id_LOC);
+                else {
+                    delay->cluster = delay->name;
+                    ci->cluster = delay->name;
+                    delay->constr_children.push_back(ci);
+                }
+            }
+        } else {
+            CellInfo *tx = ci;
+            if (ci->type == id_ODELAYE3) {
+                tx = driver(ci->getPort(id_ODATAIN));
+                if (!tx || tx->type != id_OSERDESE3 || ci->getPort(id_ODATAIN)->driver.port != id_OQ)
+                    log_error("'%s' requires an OSERDESE3 or fabric source on ODATAIN.\n", ctx->nameOf(ci));
+            }
+            NetInfo *data = ci->getPort(ci == tx ? id_OQ : id_DATAOUT);
+            if (!data || data->users.entries() != 1)
+                log_error("'%s' requires a single dedicated output connection.\n", ctx->nameOf(ci));
+            auto &sink = *data->users.begin();
+            if (ci == tx && sink.cell->type == id_ODELAYE3 && sink.port == id_ODATAIN)
+                continue;
+            if (sink.cell->type != id_IOB_OUTBUF || sink.port != id_I)
+                log_error("Expected an output buffer after '%s'.\n", ctx->nameOf(ci));
+            constrain(ci, sink.cell);
+            if (ci != tx)
+                constrain(tx, sink.cell);
+        }
+    }
+
+    pack_xcup_delay_cascades(ctx, cascade_masters, cascade_slaves);
+
+    // UltraScale+ IDELAYCTRL maps to BITSLICE_CONTROL (one per active nibble).
+    if (!time_delays.empty() && idelayctrls.empty())
+        log_error("TIME-mode delay '%s' requires an IDELAYCTRL.\n", ctx->nameOf(time_delays.front()));
+    if (idelayctrls.empty())
+        return;
+
+    if (idelayctrls.size() > 1) {
+        packer.merge_idelayctrls(idelayctrls);
+        packer.flush_cells();
+    }
+    CellInfo *idc = idelayctrls.front();
+    auto ctrl_for_rxtx = [&](const std::string &rxtx) -> std::string {
+        auto pos = rxtx.rfind('Y');
+        if (!boost::starts_with(rxtx, "BITSLICE_RX_TX_X0Y") || pos == std::string::npos)
+            log_error("Expected BITSLICE_RX_TX_X0Y<n> LOC, got '%s'.\n", rxtx.c_str());
+        int y = std::stoi(rxtx.substr(pos + 1));
+        int ctrl_y = 2 * (y / 13) + ((y % 13) >= 6 ? 1 : 0);
+        return "BITSLICE_CONTROL_X0Y" + std::to_string(ctrl_y);
+    };
+    std::set<std::string> ctrl_sites;
+    dict<std::string, int> fixed_delays;
+    std::vector<CellInfo *> free_time_delays;
+    for (auto *d : time_delays) {
+        if (!d->attrs.count(id_LOC)) {
+            free_time_delays.push_back(d);
+            continue;
+        }
+        const auto &loc = d->attrs.at(id_LOC).as_string();
+        ctrl_sites.insert(ctrl_for_rxtx(loc));
+        // PDRC-184: fixed TIME delays in the same bit slice share a delay value.
+        if (str_or_default(d->params, ctx->id("DELAY_TYPE"), "FIXED") == "FIXED") {
+            int value = int_or_default(d->params, ctx->id("DELAY_VALUE"), 0);
+            if (fixed_delays.count(loc) && fixed_delays.at(loc) != value)
+                log_error("FIXED TIME-mode delays at %s must have the same DELAY_VALUE.\n", loc.c_str());
+            fixed_delays[loc] = value;
+        }
+    }
+    if (!free_time_delays.empty()) {
+        if (free_time_delays.size() == 1 && ctrl_sites.empty() && !idc->attrs.count(id_LOC)) {
+            CellInfo *d = free_time_delays.front();
+            idc->type = id_BITSLICE_CONTROL_BEL;
+            idc->renamePort(id_RDY, ctx->id("VTC_RDY"));
+            d->cluster = d->name;
+            idc->cluster = d->name;
+            d->constr_children.push_back(idc);
+            return;
+        }
+        log_error("Unconstrained TIME-mode delay '%s' requires a LOC to match its IDELAYCTRL nibble.\n",
+                  ctx->nameOf(free_time_delays.front()));
+    }
+    if (idc->attrs.count(id_LOC)) {
+        std::string loc = idc->attrs.at(id_LOC).as_string();
+        if (!ctrl_sites.empty() && (ctrl_sites.size() != 1 || *ctrl_sites.begin() != loc))
+            log_error("LOC '%s' on IDELAYCTRL '%s' does not match active TIME-mode delay nibbles.\n", loc.c_str(),
+                      ctx->nameOf(idc));
+        ctrl_sites.insert(loc);
+    }
+    if (ctrl_sites.empty()) {
+        log_warning("Found IDELAYCTRL '%s' but no TIME-mode delays; leaving it unreplicated.\n", ctx->nameOf(idc));
+        idc->type = id_BITSLICE_CONTROL_BEL;
+        idc->renamePort(id_RDY, ctx->id("VTC_RDY"));
+        return;
+    }
+    if (ctrl_sites.size() == 1) {
+        idc->type = id_BITSLICE_CONTROL_BEL;
+        idc->renamePort(id_RDY, ctx->id("VTC_RDY"));
+        idc->attrs[id_LOC] = *ctrl_sites.begin();
+        return;
+    }
+    NetInfo *rdy = idc->getPort(id_RDY);
+    idc->disconnectPort(id_RDY);
+    std::vector<NetInfo *> dup_rdys;
+    int idx = 0;
+    for (const auto &site : ctrl_sites) {
+        CellInfo *dup = ctx->createCell(ctx->idf("%s$CTRL_DUP_%d", ctx->nameOf(idc), idx), id_BITSLICE_CONTROL_BEL);
+        dup->addInput(id_REFCLK);
+        dup->addInput(id_RST);
+        dup->addOutput(ctx->id("VTC_RDY"));
+        dup->connectPort(id_REFCLK, idc->getPort(id_REFCLK));
+        dup->connectPort(id_RST, idc->getPort(id_RST));
+        dup->attrs[id_LOC] = site;
+        if (rdy) {
+            NetInfo *dup_rdy = ctx->createNet(ctx->idf("%s$CTRL_DUP_%d_RDY", ctx->nameOf(idc), idx));
+            dup->connectPort(ctx->id("VTC_RDY"), dup_rdy);
+            dup_rdys.push_back(dup_rdy);
+        }
+        ++idx;
+    }
+    idc->disconnectPort(id_REFCLK);
+    idc->disconnectPort(id_RST);
+    if (rdy) {
+        std::vector<NetInfo *> anded{dup_rdys.front()};
+        for (size_t j = 1; j < dup_rdys.size(); ++j) {
+            NetInfo *out_net = (j + 1 == dup_rdys.size())
+                                       ? rdy
+                                       : ctx->createNet(ctx->idf("%s$ANDED_RDY_%zu", ctx->nameOf(idc), j));
+            packer.create_lut(idc->name.str(ctx) + "/RDY_AND_LUT_" + std::to_string(j), {anded.at(j - 1), dup_rdys.at(j)},
+                              out_net, Property(8));
+            anded.push_back(out_net);
+        }
+    }
+    packer.packed_cells.insert(idc->name);
+    packer.flush_cells();
+}
+
 void XC7Packer::pack_iologic()
 {
     log_info("Packing IOLOGIC...\n");
+    if (boost::starts_with(ctx->args.device, "xcku")) {
+        pack_xcup_ddr(*this);
+        pack_xcup_iologic(*this);
+        return;
+    }
     dict<IdString, BelId> iodelay_to_io;
     dict<IdString, XFormRule> iologic_rules;
 

@@ -917,22 +917,38 @@ bool XilinxImpl::bufce_can_reach_leaf(BelId bel) const
 // above; BelId() at the top of a column.
 BelId XilinxImpl::bram_cascade_next(BelId bel) const
 {
-    IdString cascade_in = ctx->id("CASCADEINA");
-    std::vector<WireId> frontier{ctx->getBelPinWire(bel, ctx->id("CASCADEOUTA"))}, next;
-    for (int hop = 0; hop < 3; hop++) {
+    IdString bel_type = ctx->getBelType(bel);
+    IdString cascade_out, cascade_in;
+    if (bel_type == id_RAMB36E1_RAMB36E1) {
+        cascade_out = ctx->id("CASCADEOUTA");
+        cascade_in = ctx->id("CASCADEINA");
+    } else if (bel_type == id_RAMB36E2_RAMB36E2 || bel_type == id_FIFO36E2_FIFO36E2) {
+        cascade_out = ctx->id("CASDOUTA0");
+        cascade_in = ctx->id("CASDINA0");
+    } else if (bel_type == ctx->id("BEL_URAM288")) {
+        cascade_out = ctx->id("CAS_OUT_EN_A");
+        cascade_in = ctx->id("CAS_IN_EN_A");
+    } else {
+        return BelId();
+    }
+    std::vector<WireId> frontier{ctx->getBelPinWire(bel, cascade_out)}, next;
+    pool<WireId> seen;
+    if (frontier[0] != WireId())
+        seen.insert(frontier[0]);
+    for (int hop = 0; hop < 6; hop++) {
         next.clear();
         for (WireId wire : frontier) {
-            const bool no_wire = wire == WireId();
-            if (no_wire)
+            if (wire == WireId())
                 continue;
-            for (PipId pip : ctx->getPipsDownhill(wire))
-                next.push_back(ctx->getPipDstWire(pip));
+            for (PipId pip : ctx->getPipsDownhill(wire)) {
+                WireId dst = ctx->getPipDstWire(pip);
+                if (seen.insert(dst).second)
+                    next.push_back(dst);
+            }
         }
         for (WireId wire : next) {
             for (auto bp : ctx->getWireBelPins(wire)) {
-                const bool is_next_cascade_input =
-                        bp.pin == cascade_in && bp.bel != bel && ctx->getBelType(bp.bel) == id_RAMB36E1_RAMB36E1;
-                if (is_next_cascade_input)
+                if (bp.pin == cascade_in && bp.bel != bel && ctx->getBelType(bp.bel) == bel_type)
                     return bp.bel;
             }
         }
@@ -1011,6 +1027,41 @@ bool XilinxImpl::getClusterPlacement(ClusterId cluster, BelId root_bel,
                                      std::vector<std::pair<CellInfo *, BelId>> &placement) const
 {
     CellInfo *root = getClusterRootCell(cluster);
+    if (root->type == id_IDELAYE3) {
+        // DATAOUT to D is a dedicated wire inside the same bit slice; an
+        // unconstrained TIME-mode IDELAY can also carry its nibble's BITSLICE_CONTROL.
+        if (!ctx->isValidBelForCellType(root->type, root_bel))
+            return false;
+        placement = {{root, root_bel}};
+        for (auto *child : root->constr_children) {
+            if (child->type == id_ISERDESE3) {
+                BelId rx = get_site_bel(get_bel_site(root_bel), ctx->id("ISERDES"));
+                if (rx == BelId() || !ctx->isValidBelForCellType(id_ISERDESE3, rx))
+                    return false;
+                placement.emplace_back(child, rx);
+            } else if (child->type == id_BITSLICE_CONTROL_BEL) {
+                auto sname = get_site_name(get_bel_site(root_bel)).str(ctx);
+                int y = std::stoi(sname.substr(sname.rfind('Y') + 1));
+                std::string ctrl_site =
+                        "BITSLICE_CONTROL_X0Y" + std::to_string(2 * (y / 13) + ((y % 13) >= 6 ? 1 : 0));
+                Loc loc = ctx->getBelLocation(root_bel);
+                BelId ctrl = BelId();
+                for (BelId b : ctx->getBelsByTile(loc.x, loc.y)) {
+                    if (ctx->getBelType(b) == id_BITSLICE_CONTROL_BEL &&
+                        get_site_name(get_bel_site(b)).str(ctx) == ctrl_site) {
+                        ctrl = b;
+                        break;
+                    }
+                }
+                if (ctrl == BelId())
+                    return false;
+                placement.emplace_back(child, ctrl);
+            } else {
+                return false;
+            }
+        }
+        return true;
+    }
     if (root->type == id_CARRY8) {
         if (!ctx->isValidBelForCellType(root->type, root_bel))
             return false;
@@ -1076,7 +1127,8 @@ bool XilinxImpl::getClusterPlacement(ClusterId cluster, BelId root_bel,
         }
         return true;
     }
-    const bool is_a_bram_cascade = root->type == id_RAMB36E1_RAMB36E1;
+    const bool is_a_bram_cascade =
+            root->type.in(id_RAMB36E1_RAMB36E1, id_RAMB36E2_RAMB36E2, id_FIFO36E2_FIFO36E2, ctx->id("BEL_URAM288"));
     if (!is_a_bram_cascade)
         return HimbaechelAPI::getClusterPlacement(cluster, root_bel, placement);
     const bool root_bel_fits = ctx->isValidBelForCellType(root->type, root_bel);
@@ -1133,7 +1185,9 @@ Loc XilinxImpl::getClusterOffset(const CellInfo *cell) const
         }
         return HimbaechelAPI::getClusterOffset(cell);
     }
-    const bool in_a_bram_cascade = root->type == id_RAMB36E1_RAMB36E1 && root != cell;
+    const bool in_a_bram_cascade =
+            root->type.in(id_RAMB36E1_RAMB36E1, id_RAMB36E2_RAMB36E2, id_FIFO36E2_FIFO36E2, ctx->id("BEL_URAM288")) &&
+            root != cell;
     const bool root_is_placed = root->bel != BelId();
     const bool offset_follows_the_chipdb = in_a_bram_cascade && root_is_placed;
     if (!offset_follows_the_chipdb)
@@ -1497,7 +1551,7 @@ void XilinxImpl::fixup_routing()
      */
     for (auto &cell : ctx->cells) {
         CellInfo *ci = cell.second.get();
-        if (ci->type == id_OSERDESE3) {
+        if (ci->type == id_OSERDESE3 && !boost::starts_with(ctx->args.device, "xcku")) {
             if (ci->getPort(id_T_OUT) != nullptr)
                 continue;
             ci->params[id_OSERDES_T_BYPASS] = std::string("TRUE");

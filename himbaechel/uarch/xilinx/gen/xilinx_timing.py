@@ -265,11 +265,34 @@ class TimingDir:
                     lo, hi, slow_lo, slow_hi = zip(*values)
                     cell.add_comb_arc(src, dst, value((min(lo), max(hi), min(slow_lo), max(slow_hi))))
 
+    def iddre1_variants(self, grade):
+        # The SDF lists both polarities of both clocks for each pin. Keep
+        # two capture checks on D, but only the active launch edge per Q.
+        entries = self.cells.get(("IDDRE1", "BITSLICE_COMPONENT_RX_TX/ISERDES"), {}).get(grade)
+        if not entries:
+            return
+        for mode, inv_c, inv_cb in itertools.product(("OPPOSITE", "SAME"), (0, 1), (0, 1)):
+            cell = self.timing.add_cell_variant(grade, f"IDDRE1_{mode}_{inv_c}{inv_cb}")
+            active = {"CLK": "negedge" if inv_c else "posedge", "CLK_B": "negedge" if inv_cb else "posedge"}
+            # Packed Q0/Q1 are primitive Q1/Q2. Both SAME_EDGE modes
+            # transfer the second sample to C before presenting it.
+            launch = {"Q0": "CLK", "Q1": "CLK_B" if mode == "OPPOSITE" else "CLK"}
+            for entry in entries:
+                if isinstance(entry, parse_sdf.SetupHoldCheck) and entry.pin == "D":
+                    edge, clock = entry.clock
+                    if active.get(clock) == edge:
+                        cell.add_setup_hold(clock, "D", EDGES[edge], value(span(entry.setup)), value(span(entry.hold)))
+                elif isinstance(entry, parse_sdf.IOPath):
+                    edge, clock = entry.from_pin
+                    if launch.get(entry.to_pin) == clock and active.get(clock) == edge:
+                        cell.add_clock_out(clock, entry.to_pin, EDGES[edge], value(corners(entry)))
+
     def cell_variants(self, fallback={}):
         """Every grade's cell variants; an arc the directory lacks takes
         `fallback`'s for its variant (X-Ray's SDF entries)."""
         for g in self.grades:
             self.comb_variants(g)
+            self.iddre1_variants(g)
             for variant, source in CLOCK_BUFFERS.items():
                 entries = self.cells.get(source, {}).get(g)
                 if not entries:

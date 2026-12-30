@@ -487,6 +487,8 @@ void XC7Packer::pack_plls()
                     if (n != nullptr)
                         ci->disconnectPort(p);
                     ci->connectPort(p, ctx->nets.at(ctx->id("$PACKER_VCC_NET")).get());
+                    if (p == id_RST)
+                        ci->params[ctx->id(inv_param)] = Property(1, 1);
                 }
             };
             tie_gnd_to_vcc("RST", "IS_RST_INVERTED");
@@ -894,10 +896,11 @@ void XilinxImpl::drop_unreachable_constants()
     const pool<IdString> routing{ctx->id("NODE_PINFEED"), ctx->id("NODE_PINBOUNCE"), ctx->id("NODE_LOCAL"),
                                  ctx->id("NODE_SINGLE"),  ctx->id("NODE_DOUBLE"),    ctx->id("NODE_HQUAD"),
                                  ctx->id("NODE_VQUAD"),   ctx->id("NODE_HLONG"),     ctx->id("NODE_VLONG")};
-    for (IdString name : {ctx->id("$PACKER_GND_NET"), ctx->id("$PACKER_VCC_NET")}) {
-        if (!ctx->nets.count(name))
+    for (auto &net_entry : ctx->nets) {
+        const std::string nname = net_entry.first.str(ctx);
+        if (nname != "$PACKER_VCC_NET" && nname != "$PACKER_GND_NET" && !boost::starts_with(nname, "$PACKER_GND_NET_"))
             continue;
-        NetInfo *ni = ctx->nets.at(name).get();
+        NetInfo *ni = net_entry.second.get();
         std::vector<std::pair<CellInfo *, IdString>> unreachable;
         for (auto &usr : ni->users) {
             WireId sink = ctx->getNetinfoSinkWire(ni, usr, 0);
@@ -1025,10 +1028,26 @@ void XilinxImpl::route_clocks()
             }
             return false;
         };
-        const bool through_a_root = clk_net->driver.cell->type.str(ctx) == "BUFG_GT_BUFG_GT" && regions.size() > 1 &&
-                                    !into_the_hard_blocks();
+        // A KU3P fabric clock can also bypass BUFCE_ROW in its own region.
+        // Mixing that shortcut with buffered regions caused cross-region
+        // hold failures on PicoRV32 even when static timing passed.
+        const bool fabric_clock = boost::starts_with(ctx->args.device, "xcku") &&
+                                  clk_net->driver.cell->type.in(id_BUFCE_BUFCE, id_BUFGCTRL, id_BUFGCE_DIV_BUFGCE_DIV);
+        const bool gt_clock = clk_net->driver.cell->type.str(ctx) == "BUFG_GT_BUFG_GT";
+        const bool through_a_root = regions.size() > 1 && (fabric_clock || (gt_clock && !into_the_hard_blocks()));
         auto straight_onto_a_track = [&](PipId pip) {
             const std::string src = ctx->getWireName(ctx->getPipSrcWire(pip)).str(ctx);
+            if (fabric_clock) {
+                if (src.find("CLK_CMT_MUX_16_ENC_") == std::string::npos)
+                    return false;
+                // Identify the bypass by the other input of the same mux.
+                // Keep the encoder's paths onto the vertical spine available.
+                for (auto alt : ctx->getPipsUphill(ctx->getPipDstWire(pip))) {
+                    if (ctx->getWireName(ctx->getPipSrcWire(alt)).str(ctx).find("CLK_BUFCE_ROW_") != std::string::npos)
+                        return true;
+                }
+                return false;
+            }
             const std::string dst = ctx->getWireName(ctx->getPipDstWire(pip)).str(ctx);
             return src.find("CLK_BUFG_GT_WITH_OPTINVS") != std::string::npos &&
                    dst.find("CLK_HDISTR") != std::string::npos;

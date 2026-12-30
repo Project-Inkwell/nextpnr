@@ -878,8 +878,11 @@ void XilinxPacker::constrain_srl_cascades()
             auto fnd = next_srl.find(cur);
             cur = (fnd == next_srl.end()) ? nullptr : fnd->second;
         }
-        for (size_t g = 0; g < chain.size(); g += 4) {
-            size_t glen = std::min<size_t>(4, chain.size() - g);
+        const bool is_usplus = boost::starts_with(ctx->args.device, "xcku");
+        const size_t max_chain = is_usplus ? 8 : 4;
+        const int top_letter = int(max_chain) - 1;
+        for (size_t g = 0; g < chain.size(); g += max_chain) {
+            size_t glen = std::min<size_t>(max_chain, chain.size() - g);
             if (glen > 1) {
                 // Imported (BEL-pinned) chains were already placed legally;
                 // adding constraints on top would fight the pin (cf. the
@@ -895,7 +898,7 @@ void XilinxPacker::constrain_srl_cascades()
                     CellInfo *base = chain[g];
                     base->cluster = base->name;
                     base->constr_abs_z = true;
-                    base->constr_z = (3 << 4) | BEL_6LUT; // head at D6LUT
+                    base->constr_z = (top_letter << 4) | BEL_6LUT; // head at H6LUT (US+) or D6LUT (7-series)
                     for (size_t i = 1; i < glen; i++) {
                         CellInfo *m = chain[g + i];
                         m->cluster = base->name;
@@ -903,7 +906,11 @@ void XilinxPacker::constrain_srl_cascades()
                         m->constr_x = 0;
                         m->constr_y = 0;
                         m->constr_abs_z = true;
-                        m->constr_z = ((3 - int(i)) << 4) | BEL_6LUT; // then C, B, A
+                        m->constr_z = ((top_letter - int(i)) << 4) | BEL_6LUT; // then G..A (US+) or C..A (7-series)
+                        // On UltraScale+, in-slice SRL cascade enters the downstream LUT on its
+                        // dedicated SIN pin (wired directly to the upper LUT's MC31), not DI1.
+                        if (is_usplus)
+                            m->renamePort(id_DI1, ctx->id("SIN"));
                     }
                     clusters++;
                 }
@@ -1384,6 +1391,95 @@ void XC7Packer::pack_bram_usplus()
                 set_port(ctx->id(prefix + std::to_string(i) + "]"), nets.at(i % used));
         }
     }
+    // UltraScale+ FIFOs (FIFO36E2 -> FIFO36E2_FIFO36E2, FIFO18E2 -> FIFO18E2_FIFO18E2).
+    for (auto &fkind :
+         {std::make_pair(id_FIFO36E2, id_FIFO36E2_FIFO36E2), std::make_pair(id_FIFO18E2, id_FIFO18E2_FIFO18E2)}) {
+        const bool is_36 = fkind.first == id_FIFO36E2;
+        bool used = false;
+        for (auto &cell : ctx->cells)
+            used |= cell.second->type == fkind.first;
+        if (!used)
+            continue;
+        auto &rule = rules[fkind.first];
+        rule.new_type = fkind.second;
+        const int half_d = is_36 ? 32 : 16;
+        const int half_p = is_36 ? 4 : 2;
+        const int full_w = is_36 ? 72 : 36;
+        for (int i = 0; i < half_d; i++) {
+            rule.port_xform[ctx->idf("DOUT[%d]", i)] = ctx->idf("DOUTA%d", i);
+            rule.port_xform[ctx->idf("DOUT[%d]", i + half_d)] = ctx->idf("DOUTB%d", i);
+            rule.port_xform[ctx->idf("CASDIN[%d]", i)] = ctx->idf("CASDINA%d", i);
+            rule.port_xform[ctx->idf("CASDIN[%d]", i + half_d)] = ctx->idf("CASDINB%d", i);
+            rule.port_xform[ctx->idf("CASDOUT[%d]", i)] = ctx->idf("CASDOUTA%d", i);
+            rule.port_xform[ctx->idf("CASDOUT[%d]", i + half_d)] = ctx->idf("CASDOUTB%d", i);
+        }
+        for (int i = 0; i < half_p; i++) {
+            rule.port_xform[ctx->idf("DOUTP[%d]", i)] = ctx->idf("DOUTPA%d", i);
+            rule.port_xform[ctx->idf("DOUTP[%d]", i + half_p)] = ctx->idf("DOUTPB%d", i);
+            rule.port_xform[ctx->idf("CASDINP[%d]", i)] = ctx->idf("CASDINPA%d", i);
+            rule.port_xform[ctx->idf("CASDINP[%d]", i + half_p)] = ctx->idf("CASDINPB%d", i);
+            rule.port_xform[ctx->idf("CASDOUTP[%d]", i)] = ctx->idf("CASDOUTPA%d", i);
+            rule.port_xform[ctx->idf("CASDOUTP[%d]", i + half_p)] = ctx->idf("CASDOUTPB%d", i);
+        }
+        if (is_36) {
+            for (const char *p : {"RDCLK", "WRCLK", "RDEN", "WREN", "REGCE", "RSTREG", "SLEEP"})
+                rule.port_multixform[ctx->id(p)] = {ctx->idf("%sL", p), ctx->idf("%sU", p)};
+            for (const char *p : {"CASDOMUX", "CASOREGIMUX"})
+                rule.port_multixform[ctx->id(p)] = {ctx->idf("%sAL", p), ctx->idf("%sAU", p),
+                                                    ctx->idf("%sBL", p), ctx->idf("%sBU", p)};
+            for (const char *p : {"CASDOMUXEN", "CASOREGIMUXEN"})
+                rule.port_multixform[ctx->id(p)] = {ctx->idf("%s_AL", p), ctx->idf("%s_AU", p),
+                                                    ctx->idf("%s_BL", p), ctx->idf("%s_BU", p)};
+        } else {
+            for (const char *p : {"CASDOMUX", "CASOREGIMUX"})
+                rule.port_multixform[ctx->id(p)] = {ctx->idf("%sA", p), ctx->idf("%sB", p)};
+            for (const char *p : {"CASDOMUXEN", "CASOREGIMUXEN"})
+                rule.port_multixform[ctx->id(p)] = {ctx->idf("%s_A", p), ctx->idf("%s_B", p)};
+        }
+        NetInfo *gnd = ctx->nets.at(ctx->id("$PACKER_GND_NET")).get();
+        NetInfo *vcc = ctx->nets.at(ctx->id("$PACKER_VCC_NET")).get();
+        for (auto &cell : ctx->cells) {
+            CellInfo *ci = cell.second.get();
+            if (ci->type != fkind.first)
+                continue;
+            // In full-width SDP mode (72 on FIFO36E2, 36 on FIFO18E2), DIN[0..half-1]
+            // maps to DINA and DIN[half..2*half-1] maps to DINB. In all narrower modes,
+            // Vivado routes DIN[0..half-1] onto port B (DINB / DINPB) and leaves DINA unused.
+            const bool is_full = int_or_default(ci->params, ctx->id("WRITE_WIDTH"), 4) == full_w;
+            auto move_port = [&](IdString from, IdString to) {
+                NetInfo *net = ci->getPort(from);
+                ci->disconnectPort(from);
+                ci->ports.erase(from);
+                if (net != nullptr && to != IdString()) {
+                    if (!ci->ports.count(to))
+                        ci->addInput(to);
+                    ci->connectPort(to, net);
+                }
+            };
+            for (int i = 0; i < half_d; i++) {
+                move_port(ctx->idf("DIN[%d]", i), is_full ? ctx->idf("DINA%d", i) : ctx->idf("DINB%d", i));
+                move_port(ctx->idf("DIN[%d]", i + half_d), is_full ? ctx->idf("DINB%d", i) : IdString());
+            }
+            for (int i = 0; i < half_p; i++) {
+                move_port(ctx->idf("DINP[%d]", i), is_full ? ctx->idf("DINPA%d", i) : ctx->idf("DINPB%d", i));
+                move_port(ctx->idf("DINP[%d]", i + half_p), is_full ? ctx->idf("DINPB%d", i) : IdString());
+            }
+            auto tie_if_unconn = [&](const char *pname, NetInfo *net) {
+                IdString pid = ctx->id(pname);
+                if (!ci->ports.count(pid))
+                    ci->addInput(pid);
+                if (ci->getPort(pid) == nullptr)
+                    ci->connectPort(pid, net);
+            };
+            for (const char *p : {"SLEEP", "RST", "RSTREG"})
+                tie_if_unconn(p, gnd);
+            if (is_36) {
+                tie_if_unconn("INJECTSBITERR", gnd);
+                tie_if_unconn("INJECTDBITERR", gnd);
+            }
+            tie_if_unconn("REGCE", vcc);
+        }
+    }
     // UltraScale+ UltraRAM (URAM288 / URAM288_BASE) -> BEL_URAM288.
     for (const char *uram_name : {"URAM288", "URAM288_BASE"}) {
         IdString utype = ctx->id(uram_name);
@@ -1417,6 +1513,64 @@ void XC7Packer::pack_bram_usplus()
     }
     if (!rules.empty())
         generic_xform(rules, false);
+
+    // Cluster UltraScale+ RAMB36E2, FIFO36E2, and URAM288 cascade chains so
+    // dedicated vertical cascade wires always connect adjacent column sites.
+    auto cluster_usplus_cascades = [&](IdString cell_type,
+                                       const std::vector<std::pair<IdString, IdString>> &port_pairs, int step_y) {
+        auto cascade_sink = [&](CellInfo *ci) -> CellInfo * {
+            for (auto &pp : port_pairs) {
+                NetInfo *net = ci->getPort(pp.first);
+                if (net == nullptr)
+                    continue;
+                for (auto &usr : net->users) {
+                    if (usr.cell->type == cell_type && usr.port == pp.second)
+                        return usr.cell;
+                }
+            }
+            return nullptr;
+        };
+        std::vector<CellInfo *> cells;
+        pool<IdString> has_pred;
+        for (auto &cell : ctx->cells) {
+            CellInfo *ci = cell.second.get();
+            if (ci->type != cell_type)
+                continue;
+            cells.push_back(ci);
+            if (CellInfo *sink = cascade_sink(ci))
+                has_pred.insert(sink->name);
+        }
+        int chains = 0;
+        for (CellInfo *root : cells) {
+            if (has_pred.count(root->name) || cascade_sink(root) == nullptr)
+                continue;
+            root->cluster = root->name;
+            int dy = 0;
+            for (CellInfo *ci = cascade_sink(root); ci != nullptr; ci = cascade_sink(ci)) {
+                if (ci->cluster != ClusterId())
+                    log_error("%s cascade from %s reaches %s twice\n", cell_type.c_str(ctx), ctx->nameOf(root),
+                              ctx->nameOf(ci));
+                dy -= step_y;
+                ci->cluster = root->name;
+                ci->constr_x = 0;
+                ci->constr_y = dy;
+                root->constr_children.push_back(ci);
+            }
+            ++chains;
+        }
+        if (chains > 0)
+            log_info("Found %d %s cascade chain(s)\n", chains, cell_type.c_str(ctx));
+    };
+    cluster_usplus_cascades(
+            id_RAMB36E2_RAMB36E2,
+            {{ctx->id("CASDOUTA0"), ctx->id("CASDINA0")}, {ctx->id("CASDOUTB0"), ctx->id("CASDINB0")}}, 5);
+    cluster_usplus_cascades(
+            id_FIFO36E2_FIFO36E2,
+            {{ctx->id("CASDOUTA0"), ctx->id("CASDINA0")}, {ctx->id("CASNXTEMPTY"), ctx->id("CASPRVEMPTY")}}, 5);
+    cluster_usplus_cascades(
+            ctx->id("BEL_URAM288"),
+            {{ctx->id("CAS_OUT_EN_A"), ctx->id("CAS_IN_EN_A")}, {ctx->id("CAS_OUT_EN_B"), ctx->id("CAS_IN_EN_B")}},
+            4);
 }
 
 void XC7Packer::pack_bram()
@@ -2048,8 +2202,9 @@ void XilinxImpl::pack()
     }
 
     // UltraScale+ INT tiles carry VCC_WIRE only (no GND_WIRE): drive any
-    // remaining $PACKER_GND_NET sinks from a constant-0 SLICE_LUTX, matching
-    // Vivado's O6=0 tie-off LUTs.
+    // remaining $PACKER_GND_NET sinks from local constant-0 SLICE_LUTX tie-off
+    // LUTs (split at <=48 sinks per LUT, grouped by sink cell so hard IP blocks
+    // each get nearby tie-offs instead of one chip-spanning high-fanout net).
     if (boost::starts_with(ctx->args.device, "xcku")) {
         auto gnd_it = ctx->nets.find(ctx->id("$PACKER_GND_NET"));
         if (gnd_it != ctx->nets.end() && !gnd_it->second->users.empty()) {
@@ -2059,14 +2214,35 @@ void XilinxImpl::pack()
                 old_drv->disconnectPort(id_Y);
                 ctx->cells.erase(old_drv->name);
             }
-            CellInfo *gnd_lut = ctx->createCell(ctx->id("$PACKER_GND_LUT"), id_SLICE_LUTX);
-            gnd_lut->params[id_INIT] = Property(0, 64);
-            gnd_lut->attrs[id_X_ORIG_TYPE] = Property("LUT1");
-            gnd_lut->addOutput(id_O6);
-            gnd_lut->connectPort(id_O6, gnd_net);
-            gnd_net->constant_value = IdString();
-            log_info("Driven %zu remaining GND sink(s) from constant-0 LUT '$PACKER_GND_LUT'\n",
-                     gnd_net->users.entries());
+            std::vector<PortRef> users;
+            users.reserve(gnd_net->users.entries());
+            for (auto &u : gnd_net->users)
+                users.push_back(u);
+            std::sort(users.begin(), users.end(), [&](const PortRef &a, const PortRef &b) {
+                return a.cell->name.str(ctx) < b.cell->name.str(ctx);
+            });
+            constexpr size_t max_fanout = 48;
+            int n_luts = 0;
+            for (size_t start = 0; start < users.size(); start += max_fanout) {
+                size_t end = std::min(start + max_fanout, users.size());
+                NetInfo *net = (start == 0) ? gnd_net : ctx->createNet(ctx->idf("$PACKER_GND_NET_%d", n_luts));
+                CellInfo *gnd_lut = ctx->createCell(
+                        (n_luts == 0) ? ctx->id("$PACKER_GND_LUT") : ctx->idf("$PACKER_GND_LUT_%d", n_luts),
+                        id_SLICE_LUTX);
+                gnd_lut->params[id_INIT] = Property(0, 64);
+                gnd_lut->attrs[id_X_ORIG_TYPE] = Property("LUT1");
+                gnd_lut->addOutput(id_O6);
+                gnd_lut->connectPort(id_O6, net);
+                net->constant_value = IdString();
+                if (start > 0) {
+                    for (size_t i = start; i < end; i++) {
+                        users[i].cell->disconnectPort(users[i].port);
+                        users[i].cell->connectPort(users[i].port, net);
+                    }
+                }
+                ++n_luts;
+            }
+            log_info("Driven %zu remaining GND sink(s) from %d constant-0 LUT(s)\n", users.size(), n_luts);
         }
     }
 }

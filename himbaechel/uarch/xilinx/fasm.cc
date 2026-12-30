@@ -5876,7 +5876,9 @@ struct FasmBackend
                 if (is_dram5 && lut5->bel != BelId())
                     write_usplus_setting(lut5->bel, "LUTMODE", "RAM");
                 if (is_srl) {
-                    write_usplus_setting(entry.first, "LUTRAMMODE", is_srl16 ? "SRL16" : "SRL32");
+                    const bool cascaded = is_srl32 && lut6->getPort(ctx->id("SIN")) != nullptr;
+                    write_usplus_setting(entry.first, "LUTRAMMODE",
+                                         is_srl16 ? "SRL16" : (cascaded ? "SRL32_CASCADE" : "SRL32"));
                 } else {
                     const std::string dtype = str_or_default(ref->attrs, ctx->id("X_DRAM_ORIG_TYPE"), orig_type);
                     std::string mode = "SPRAM64";
@@ -5916,22 +5918,101 @@ struct FasmBackend
     {
         for (auto &cell : ctx->cells) {
             CellInfo *ci = cell.second.get();
-            const bool is_36 = ci->type == id_RAMB36E2_RAMB36E2;
-            if (!(is_36 || ci->type == id_RAMB18E2_RAMB18E2) || ci->bel == BelId())
+            const bool is_r36 = ci->type == id_RAMB36E2_RAMB36E2;
+            const bool is_r18 = ci->type == id_RAMB18E2_RAMB18E2;
+            const bool is_f36 = ci->type == id_FIFO36E2_FIFO36E2;
+            const bool is_f18 = ci->type == id_FIFO18E2_FIFO18E2;
+            if (!(is_r36 || is_r18 || is_f36 || is_f18) || ci->bel == BelId())
                 continue;
-            // Its settings and contents are the variant's element's, as
-            // Vivado's sites.txt names them (RAMB36_X2.RAMB36E2): what the
-            // database states its tile's bits as functions of.
             const std::string element = usplus_element(ci->bel);
             const std::string &setting_element = element;
+            const std::string site_prefix = element.substr(0, element.rfind('.'));
+            if (is_f36 || is_f18) {
+                std::vector<std::pair<std::string, std::string>> fdefaults = {
+                        {"CLOCK_DOMAINS", "COMMON"},
+                        {"FIRST_WORD_FALL_THROUGH", "FALSE"},
+                        {"REGISTER_MODE", "UNREGISTERED"},
+                        {"READ_WIDTH", "4"},
+                        {"WRITE_WIDTH", "4"},
+                        {"CASCADE_ORDER", "NONE"},
+                };
+                if (is_f36) {
+                    fdefaults.push_back({"EN_ECC_READ", "FALSE"});
+                    fdefaults.push_back({"EN_ECC_WRITE", "FALSE"});
+                    fdefaults.push_back({"EN_ECC_PIPE", "FALSE"});
+                }
+                for (auto &d : fdefaults)
+                    if (!ci->params.count(ctx->id(d.first)))
+                        out << setting_element << "." << d.first << "." << d.second << std::endl;
+                for (auto &param : ci->params) {
+                    const std::string name = param.first.str(ctx);
+                    if (name == "PROG_EMPTY_THRESH" || name == "PROG_FULL_THRESH" ||
+                        (boost::starts_with(name, "IS_") && boost::ends_with(name, "_INVERTED")))
+                        continue;
+                    const Property &value = param.second;
+                    out << setting_element << "." << name << "."
+                        << (value.is_string ? value.as_string() : std::to_string(value.as_int64())) << std::endl;
+                }
+                // Compute hardware 13-bit comparator thresholds (nibble-scaled,
+                // adjusted for FWFT / REGISTERED / EN_ECC_PIPE pipeline depth).
+                auto width_scale = [](int w) -> int {
+                    switch (w) {
+                    case 72: return 16;
+                    case 36: return 8;
+                    case 18: return 4;
+                    case 9: return 2;
+                    default: return 1;
+                    }
+                };
+                const int rw = int_or_default(ci->params, ctx->id("READ_WIDTH"), 4);
+                const int ww = int_or_default(ci->params, ctx->id("WRITE_WIDTH"), 4);
+                const int pe = int_or_default(ci->params, ctx->id("PROG_EMPTY_THRESH"), 256);
+                const int pf = int_or_default(ci->params, ctx->id("PROG_FULL_THRESH"), 256);
+                const bool fwft = str_or_default(ci->params, ctx->id("FIRST_WORD_FALL_THROUGH"), "FALSE") == "TRUE";
+                const bool reg = str_or_default(ci->params, ctx->id("REGISTER_MODE"), "UNREGISTERED") == "REGISTERED";
+                const bool ecc_pipe = is_f36 && str_or_default(ci->params, ctx->id("EN_ECC_PIPE"), "FALSE") == "TRUE";
+                const int adj = (fwft ? 1 : 0) + (reg ? 1 : 0) + (ecc_pipe ? 1 : 0);
+                const int depth_nibbles = is_f36 ? 8192 : 4096;
+                const int pe_raw = ((pe + 1 - adj) * width_scale(rw)) & 0x1FFF;
+                const int pf_raw = (depth_nibbles - (pf - adj) * width_scale(ww)) & 0x1FFF;
+                out << setting_element << ".PROG_EMPTY_RAW[12:0] = 13'b";
+                for (int i = 12; i >= 0; i--)
+                    out << (((pe_raw >> i) & 1) ? '1' : '0');
+                out << std::endl;
+                out << setting_element << ".PROG_FULL_RAW[12:0] = 13'b";
+                for (int i = 12; i >= 0; i--)
+                    out << (((pf_raw >> i) & 1) ? '1' : '0');
+                out << std::endl;
+                const std::vector<std::pair<const char *, const char *>> finverters = {
+                        {"IS_RDCLK_INVERTED", "CLK_OPTINV_CLKA"}, {"IS_WRCLK_INVERTED", "CLK_OPTINV_CLKB"},
+                        {"IS_RDEN_INVERTED", "OPTINV_ENARDEN"},   {"IS_WREN_INVERTED", "OPTINV_ENBWREN"},
+                        {"IS_RSTREG_INVERTED", "OPTINV_RSTREGA"}};
+                for (auto &inv : finverters) {
+                    const bool inverted = int_or_default(ci->params, ctx->id(inv.first), 0) != 0;
+                    for (const char *half : is_f36 ? std::vector<const char *>{"_L", "_U"} : std::vector<const char *>{"_L"})
+                        out << site_prefix << "." << inv.second << half << ".INVERT." << (inverted ? "TRUE" : "FALSE")
+                            << std::endl;
+                }
+                const bool rst_inv = int_or_default(ci->params, ctx->id("IS_RST_INVERTED"), 0) != 0;
+                out << site_prefix << ".OPTINV_FIFORST.INVERT." << (rst_inv ? "TRUE" : "FALSE") << std::endl;
+                continue;
+            }
+            const bool is_36 = is_r36;
             // What yosys leaves unset, as Vivado sets it: a function met
             // these values, never an unset one.
             const int width = is_36 ? 36 : 18;
-            const std::vector<std::pair<std::string, std::string>> defaults = {
+            std::vector<std::pair<std::string, std::string>> defaults = {
                     {"DOA_REG", "0"},           {"DOB_REG", "0"},           {"WRITE_MODE_A", "WRITE_FIRST"},
                     {"WRITE_MODE_B", "WRITE_FIRST"}, {"RSTREG_PRIORITY_A", "RSTREG"}, {"RSTREG_PRIORITY_B", "RSTREG"},
                     {"CLOCK_DOMAINS", "INDEPENDENT"}, {"READ_WIDTH_A", "0"},       {"READ_WIDTH_B", "0"},
                     {"WRITE_WIDTH_A", "0"},     {"WRITE_WIDTH_B", "0"}};
+            if (is_36) {
+                defaults.push_back({"EN_ECC_READ", "FALSE"});
+                defaults.push_back({"EN_ECC_WRITE", "FALSE"});
+                defaults.push_back({"EN_ECC_PIPE", "FALSE"});
+                defaults.push_back({"CASCADE_ORDER_A", "NONE"});
+                defaults.push_back({"CASCADE_ORDER_B", "NONE"});
+            }
             for (auto &d : defaults)
                 if (!ci->params.count(ctx->id(d.first)))
                     out << setting_element << "." << d.first << "." << d.second << std::endl;
@@ -5946,7 +6027,6 @@ struct FasmBackend
                     {"IS_RSTRAMARSTRAM_INVERTED", "OPTINV_RSTRAMA"}, {"IS_RSTRAMB_INVERTED", "OPTINV_RSTRAMB"},
                     {"IS_RSTREGARSTREG_INVERTED", "OPTINV_RSTREGA"}, {"IS_RSTREGB_INVERTED", "OPTINV_RSTREGB"}};
             const std::string bel_name = uarch->bel_name_in_site(ci->bel).str(ctx);
-            const std::string site_prefix = element.substr(0, element.rfind('.'));
             for (auto &inv : inverters) {
                 const bool inverted = int_or_default(ci->params, ctx->id(inv.first), 0) != 0;
                 for (const char *half : is_36 ? std::vector<const char *>{"_L", "_U"}
@@ -5976,8 +6056,12 @@ struct FasmBackend
             out << setting_element << ".IS_UPPER_INSTANCE." << (upper ? "TRUE" : "FALSE") << std::endl;
             for (const char *mux : {"CASDIMUX", "CASDOMUX", "CASOREGIMUX"})
                 for (const char *port : {"A", "B"})
-                    for (const char *half : is_36 ? std::vector<const char *>{"L", "U"} : std::vector<const char *>{""})
-                        out << setting_element << "." << mux << port << half << "_GND.TRUE" << std::endl;
+                    for (const char *half : is_36 ? std::vector<const char *>{"L", "U"} : std::vector<const char *>{""}) {
+                        const NetInfo *net = ci->getPort(ctx->id(std::string(mux) + port + half));
+                        const bool driven = net != nullptr && net->driver.cell != nullptr && !usplus_constant(net);
+                        out << setting_element << "." << mux << port << half << "_GND." << (driven ? "FALSE" : "TRUE")
+                            << std::endl;
+                    }
         }
     }
 
@@ -6479,6 +6563,15 @@ struct FasmBackend
                     uint32_t r1 = encode_counter(param_d("CLKOUT1_DIVIDE", 1.0), param_d("CLKOUT1_PHASE", 0.0),
                                                  param_d("CLKOUT1_DUTY_CYCLE", 0.5), false, dummy, dummy);
                     uint32_t rfb = encode_counter(mult_f, param_d("CLKFBOUT_PHASE", 0.0), 0.5, false, dummy, dummy);
+                    emit_vec("IS_RST_INVERTED", int_or_default(ci->params, ctx->id("IS_RST_INVERTED"), 0), 1);
+                    // With CLKOUTPHY driving native I/O the two fabric outputs
+                    // are optional. Bit 12 enables the corresponding counter.
+                    if (ci->getPort(ctx->id("CLKOUTPHY"))) {
+                        if (!ci->getPort(ctx->id("CLKOUT0")) && !ci->getPort(ctx->id("CLKOUT0B")))
+                            r0 &= ~(1u << 12);
+                        if (!ci->getPort(ctx->id("CLKOUT1")) && !ci->getPort(ctx->id("CLKOUT1B")))
+                            r1 &= ~(1u << 12);
+                    }
                     emit_vec("CLKOUT0_REG", r0, 26);
                     emit_vec("CLKOUT1_REG", r1, 26);
                     emit_vec("CLKFBOUT_REG", rfb, 26);
@@ -6618,6 +6711,143 @@ struct FasmBackend
         }
     }
 
+    void write_usplus_xiphy()
+    {
+        for (auto &cell : ctx->cells) {
+            CellInfo *ci = cell.second.get();
+            if (ci->type == id_BITSLICE_CONTROL_BEL) {
+                write_usplus_setting(ci->bel, "BISC_MULTI_FREQ_EN", "TRUE");
+                if (ci->attrs.count(ctx->id("X_NATIVE_CONTROL"))) {
+                    write_usplus_setting(ci->bel, "REFCLK_SRC", "PLLCLK");
+                    for (auto name : {"EN_DYN_ODLY_MODE", "INV_RXCLK", "RX_CLK_PHASE_N", "RX_CLK_PHASE_P",
+                                      "IDLY_VT_TRACK", "ODLY_VT_TRACK", "QDLY_VT_TRACK", "SELF_CALIBRATE",
+                                      "RX_GATING", "TX_GATING", "RXGATE_EXTEND"}) {
+                        if (ci->params.count(ctx->id(name)))
+                            write_usplus_setting(ci->bel, name, ci->params.at(ctx->id(name)).as_string());
+                    }
+                    write_usplus_setting(ci->bel, "ROUNDING_FACTOR",
+                                         std::to_string(int_or_default(ci->params, ctx->id("ROUNDING_FACTOR"), 16)));
+                    write_usplus_setting(ci->bel, "DIV_MODE", str_or_default(ci->params, ctx->id("DIV_MODE"), "DIV2"));
+                }
+                continue;
+            }
+            const bool tri = ci->type == ctx->id("TRISTATE_TX_BITSLICE");
+            const bool native = tri || ci->type.in(id_TX_BITSLICE, id_RX_BITSLICE, id_RXTX_BITSLICE);
+            if (!native && !ci->type.in(id_IDELAYE3, id_ODELAYE3, id_ISERDESE3, id_OSERDESE3))
+                continue;
+            const auto element = usplus_element(ci->bel);
+            const auto site = element.substr(0, element.rfind('.'));
+            auto setting = [&](const char *name, const std::string &value) {
+                write_usplus_setting(ci->bel, name, value);
+            };
+            auto param = [&](const char *name, const char *def) {
+                setting(name, str_or_default(ci->params, ctx->id(name), def));
+            };
+            // Component clocks terminate directly in the bit slice, without
+            // the BUFCE_LEAF which compensates clock polarity for fabric FFs.
+            auto inversion = [&](IdString pin, const char *mux) {
+                bool inv = int_or_default(ci->params, ctx->idf("IS_%s_INVERTED", pin.c_str(ctx)), 0) != 0;
+                // Native delay clocks enter through the complementary input.
+                bool clock = pin.in(id_CLK, id_CLK_B, id_CLKDIV, ctx->id("RX_CLK"), ctx->id("TX_CLK"));
+                if (native && clock)
+                    inv = !inv;
+                if (clock) {
+                    if (auto *net = ci->getPort(pin)) {
+                        auto it = net->wires.find(ctx->getBelPinWire(ci->bel, pin));
+                        if (it != net->wires.end() && it->second.pip != PipId())
+                            inv ^= leaf_clock_inverted(net, it->second.pip);
+                    }
+                }
+                out << site << ".XIPHY_" << mux << "_OPTINV.IS_INVERTED." << (inv ? 1 : 0) << std::endl;
+            };
+            if (native) {
+                const bool both = ci->type == id_RXTX_BITSLICE;
+                auto side = [&](bool rx) {
+                    const std::string prefix = both ? (rx ? "RX_" : "TX_") : "";
+                    auto key = [&](const char *name) { return ctx->id(prefix + name); };
+                    auto attr = [&](const char *name, const std::string &value) {
+                        write_usplus_setting(ci->bel, prefix + name, value);
+                    };
+                    attr("DATA_WIDTH", std::to_string(int_or_default(ci->params, key("DATA_WIDTH"), 8)));
+                    auto format = str_or_default(ci->params, key("DELAY_FORMAT"), "TIME");
+                    attr("DELAY_FORMAT", format);
+                    attr("DELAY_TYPE", str_or_default(ci->params, key("DELAY_TYPE"), "FIXED"));
+                    if (format == "TIME")
+                        attr("REFCLK_FREQUENCY", str_or_default(ci->params, key("REFCLK_FREQUENCY"), "300.000000"));
+                    attr("DELAY_VALUE", std::to_string(int_or_default(ci->params, key("DELAY_VALUE"), 0)));
+                    attr("UPDATE_MODE", str_or_default(ci->params, key("UPDATE_MODE"), "ASYNC"));
+                    inversion(key("CLK"), rx ? "IDELAY_CLK" : "ODELAY_CLK");
+                    inversion(key("RST_DLY"), rx ? "IDELAY_RST" : "ODELAY_RST");
+                    inversion(key("RST"), rx ? "ISERDES_RST" : "OSERDES_RST");
+                };
+                if (ci->type.in(id_RX_BITSLICE, id_RXTX_BITSLICE)) {
+                    side(true);
+                    setting(both ? "RX_DATA_TYPE" : "DATA_TYPE", "DATA");
+                    param("FIFO_SYNC_MODE", "FALSE");
+                }
+                if (ci->type != id_RX_BITSLICE) {
+                    side(false);
+                    setting("INIT", int_or_default(ci->params, id_INIT, 1) ? "1'b1" : "1'b0");
+                    if (!tri)
+                        param("TBYTE_CTL", "TBYTE_IN");
+                }
+                continue;
+            }
+            if (ci->type.in(id_IDELAYE3, id_ODELAYE3)) {
+                bool rx = ci->type == id_IDELAYE3;
+                if (ci->attrs.count(ctx->id("X_IDELAY_BYPASS"))) {
+                    setting("DELAY_FORMAT", "COUNT");
+                    setting("DELAY_SRC", "IDATAIN");
+                    setting("DELAY_TYPE", "FIXED");
+                    continue;
+                }
+                auto fmt = str_or_default(ci->params, ctx->id("DELAY_FORMAT"), "TIME");
+                param("CASCADE", "NONE");
+                setting("DELAY_FORMAT", fmt);
+                if (fmt == "TIME")
+                    param("REFCLK_FREQUENCY", "300.000000");
+                setting("DELAY_VALUE", std::to_string(int_or_default(ci->params, ctx->id("DELAY_VALUE"), 0)));
+                param("DELAY_TYPE", "FIXED");
+                param("UPDATE_MODE", "ASYNC");
+                if (rx) {
+                    param("DELAY_SRC", "IDATAIN");
+                    param("LOOPBACK", "FALSE");
+                }
+                if (ci->getPort(id_CLK))
+                    inversion(id_CLK, rx ? "IDELAY_CLK" : "ODELAY_CLK");
+                inversion(id_RST, rx ? "IDELAY_RST" : "ODELAY_RST");
+            } else {
+                if (ci->attrs.count(ctx->id("X_OSERDES_BYPASS"))) {
+                    setting("OSERDES_D_BYPASS", "TRUE");
+                    setting("OSERDES_T_BYPASS", "TRUE");
+                    continue;
+                }
+                setting("DATA_WIDTH", std::to_string(int_or_default(ci->params, id_DATA_WIDTH, 8)));
+                if (ci->type == id_ISERDESE3) {
+                    param("DDR_CLK_EDGE", "OPPOSITE_EDGE");
+                    param("FIFO_ENABLE", "FALSE");
+                    param("FIFO_SYNC_MODE", "FALSE");
+                    param("IDDR_MODE", "FALSE");
+                    inversion(id_CLK, "C");
+                    inversion(id_CLK_B, "C_B");
+                    if (ci->getPort(id_CLKDIV))
+                        inversion(id_CLKDIV, "RX_CLKDIV");
+                    inversion(id_RST, "ISERDES_RST");
+                } else {
+                    setting("INIT", int_or_default(ci->params, id_INIT, 0) ? "1'b1" : "1'b0");
+                    setting("OSERDES_ENABLE", "TRUE");
+                    param("ODDR_MODE", "FALSE");
+                    param("OSERDES_D_BYPASS", "FALSE");
+                    param("OSERDES_T_BYPASS", "FALSE");
+                    inversion(id_CLK, "OCLK");
+                    if (ci->getPort(id_CLKDIV))
+                        inversion(id_CLKDIV, "OCLKDIV");
+                    inversion(id_RST, "OSERDES_RST");
+                }
+            }
+        }
+    }
+
     void write_usplus_fasm()
     {
         out << "# nextpnr-himbaechel " << GIT_DESCRIBE_STR << "\n";
@@ -6630,6 +6860,7 @@ struct FasmBackend
         write_usplus_dsps();
         write_usplus_registers();
         write_usplus_outputs();
+        write_usplus_xiphy();
         write_usplus_blocks();
         write_usplus_routing();
     }
