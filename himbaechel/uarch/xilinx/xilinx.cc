@@ -106,6 +106,11 @@ po::options_description XilinxImpl::getUArchOptions()
     specific.add_options()("hold-detour-max", po::value<double>(),
                            "hold deficit (ns) up to which a routing detour is used instead of a feedthrough LUT "
                            "(default 0.5)");
+    specific.add_options()("pblock", po::value<std::string>(),
+                           "constrain placement and routing to a tilegrid rectangle x0,y0,x1,y1 (for partial "
+                           "reconfiguration)");
+    specific.add_options()("pblock-reserve", po::value<std::string>(),
+                           "FASM file listing static->PR boundary entry PIPs whose destination wires stay reserved");
     return specific;
 }
 
@@ -487,9 +492,166 @@ bool XilinxImpl::is_gt_drp_input(WireId wire) const
     return gt_drp_inputs.count(wire) != 0;
 }
 
+bool XilinxImpl::tile_in_pblock(int tile) const
+{
+    int x = 0, y = 0;
+    tile_xy(ctx->chip_info, tile, x, y);
+    return x >= pblock_x0 && x <= pblock_x1 && y >= pblock_y0 && y <= pblock_y1;
+}
+
+bool XilinxImpl::checkBelAvail(BelId bel) const
+{
+    if (pblock_active && bel.tile != 0 && !tile_in_pblock(bel.tile)) {
+        IdString bt = ctx->getBelType(bel);
+        if (!bt.in(id_PSEUDO_GND, id_PSEUDO_VCC))
+            return false;
+    }
+    return true;
+}
+
+bool XilinxImpl::checkWireAvail(WireId wire) const
+{
+    if (pblock_active && wire.tile != 0 && !tile_in_pblock(wire.tile) && !pblock_anchor_tiles.count(wire.tile))
+        return false;
+    if (!pblock_reserved_wires.empty() && pblock_reserved_wires.count(wire))
+        return false;
+    return true;
+}
+
+bool XilinxImpl::checkPipAvailForNet(PipId pip, const NetInfo *net) const
+{
+    if (pblock_active && pip.tile != 0 && !tile_in_pblock(pip.tile)) {
+        if (!pblock_anchor_tiles.count(pip.tile))
+            return false;
+        if (net != nullptr) {
+            CellInfo *drv = net->driver.cell;
+            bool is_const = (drv != nullptr && drv->type.in(id_PSEUDO_GND, id_PSEUDO_VCC));
+            bool is_anchor = (drv != nullptr && drv->bel != BelId() && pblock_anchor_cle_tiles.count(drv->bel.tile));
+            if (!is_const && !is_anchor)
+                return false;
+        }
+    }
+    return !is_pip_unavail(pip);
+}
+
+void XilinxImpl::parse_pblock_bounds()
+{
+    if (pblock_active || !ctx->args.options.count("pblock"))
+        return;
+    std::string spec = ctx->args.options["pblock"].as<std::string>();
+    int x0 = 0, y0 = 0, x1 = 0, y1 = 0;
+    char trailing = 0;
+    if (std::sscanf(spec.c_str(), "%d,%d,%d,%d%c", &x0, &y0, &x1, &y1, &trailing) != 4 || x0 > x1 || y0 > y1)
+        log_error("Invalid -o pblock='%s' (expected x0,y0,x1,y1 with x0<=x1 and y0<=y1)\n", spec.c_str());
+    pblock_x0 = x0;
+    pblock_y0 = y0;
+    pblock_x1 = x1;
+    pblock_y1 = y1;
+    pblock_active = true;
+}
+
+void XilinxImpl::apply_pblock()
+{
+    parse_pblock_bounds();
+    if (!pblock_active)
+        return;
+    int x0 = pblock_x0, y0 = pblock_y0, x1 = pblock_x1, y1 = pblock_y1;
+    pblock_anchor_tiles.clear();
+    pblock_anchor_cle_tiles.clear();
+    IdString rname = ctx->id("$PBLOCK");
+    ctx->createRectangularRegion(rname, x0, y0, x1, y1);
+    int constrained = 0;
+    for (auto &cell : ctx->cells) {
+        CellInfo *ci = cell.second.get();
+        if (ci->type.in(id_PSEUDO_GND, id_PSEUDO_VCC))
+            continue;
+        if (ci->bel != BelId()) {
+            if (!tile_in_pblock(ci->bel.tile)) {
+                // Allow explicitly locked PR boundary anchor cells just outside
+                // the pblock rectangle; reserve their CLE + adjacent INT tile
+                // exclusively for those anchor nets.
+                int bx = 0, by = 0;
+                tile_xy(ctx->chip_info, ci->bel.tile, bx, by);
+                pblock_anchor_cle_tiles.insert(ci->bel.tile);
+                pblock_anchor_tiles.insert(ci->bel.tile);
+                if (bx + 1 < ctx->chip_info->width)
+                    pblock_anchor_tiles.insert(tile_by_xy(ctx->chip_info, bx + 1, by));
+                if (bx > 0)
+                    pblock_anchor_tiles.insert(tile_by_xy(ctx->chip_info, bx - 1, by));
+            }
+            continue;
+        }
+        if (ci->region == nullptr) {
+            ctx->constrainCellToRegion(ci->name, rname);
+            constrained++;
+        }
+    }
+    log_info("pblock: constrained %d cell(s) and routing to tilegrid (%d,%d)..(%d,%d) (%d anchor tile(s))\n",
+             constrained, x0, y0, x1, y1, int(pblock_anchor_tiles.size()));
+    pblock_reserved_wires.clear();
+    pblock_reserved_tile_wires.clear();
+    if (ctx->args.options.count("pblock-reserve")) {
+        std::string rpath = ctx->args.options["pblock-reserve"].as<std::string>();
+        std::ifstream fin(rpath);
+        if (!fin)
+            log_error("Cannot open -o pblock-reserve='%s'\n", rpath.c_str());
+        dict<std::string, std::vector<std::string>> by_tile;
+        std::string line;
+        while (std::getline(fin, line)) {
+            auto hash = line.find('#');
+            if (hash != std::string::npos)
+                line.resize(hash);
+            boost::trim(line);
+            if (line.empty())
+                continue;
+            auto d1 = line.find('.');
+            auto d2 = (d1 != std::string::npos) ? line.find('.', d1 + 1) : std::string::npos;
+            if (d1 == std::string::npos || d2 == std::string::npos)
+                continue;
+            std::string tname = line.substr(0, d1);
+            std::string dst = line.substr(d1 + 1, d2 - d1 - 1);
+            // Leave anchor LUT input IMUXes free so nextpnr can tie dummy anchor inputs
+            // (make-pr replaces those two IMUX PIPs with the static entry PIPs).
+            if (dst == "IMUX_W10" || dst == "IMUX_W27")
+                continue;
+            by_tile[tname].push_back(dst);
+        }
+        for (int t = 0; t < ctx->chip_info->tile_insts.ssize(); t++) {
+            if (!tile_in_pblock(t) && !pblock_anchor_tiles.count(t))
+                continue;
+            auto it = by_tile.find(tile_name(t));
+            if (it == by_tile.end())
+                continue;
+            const auto &tinfo = chip_tile_info(ctx->chip_info, t);
+            int tx = 0, ty = 0;
+            tile_xy(ctx->chip_info, t, tx, ty);
+            if (tx > 0)
+                frozen_tiles.insert(tile_by_xy(ctx->chip_info, tx - 1, ty));
+            for (const auto &dst : it->second) {
+                IdString dst_id = ctx->id(dst);
+                for (int32_t wi = 0; wi < tinfo.wires.ssize(); wi++) {
+                    if (IdString(tinfo.wires[wi].name) == dst_id) {
+                        pblock_reserved_tile_wires.insert({t, wi});
+                        WireId w = ctx->getWireByName(ctx->getWireName(WireId(t, wi)));
+                        if (w != WireId())
+                            pblock_reserved_wires.insert(w);
+                        break;
+                    }
+                }
+            }
+        }
+        log_info("pblock: reserved %d static->PR boundary wire(s) from %s\n",
+                 int(pblock_reserved_tile_wires.size()), rpath.c_str());
+    }
+}
+
 bool XilinxImpl::is_pip_unavail(PipId pip) const
 {
+    if (pblock_active && pip.tile != 0 && !tile_in_pblock(pip.tile) && !pblock_anchor_tiles.count(pip.tile))
+        return true;
     const auto &pip_data = chip_pip_info(ctx->chip_info, pip);
+    if (!pblock_reserved_tile_wires.empty() && pblock_reserved_tile_wires.count({pip.tile, pip_data.dst_wire}))
+        return true;
     const auto &extra_data = *reinterpret_cast<const XlnxPipExtraDataPOD *>(pip_data.extra_data.get());
     unsigned pip_type = pip_data.flags;
 
@@ -683,6 +845,13 @@ if (cell.second->type.in(id_BUFR, id_BUFR_BUFR)) {
     } else if (pip_type == PIP_SITE_INTERNAL) {
         if (extra_data.bel_name == ID_TRIBUF)
             return true;
+        // On UltraScale+, FFMUX[A-H]1.D5 lacks encodings in CLE segbits (FFMUX*2.D5
+        // handles LUT5->FF2); reject it so the router uses BYP or FF2 instead.
+        if (IdString(extra_data.pip_config).str(ctx) == "D5") {
+            const std::string &bn = IdString(extra_data.bel_name).str(ctx);
+            if (bn.size() == 7 && bn[6] == '1' && bn.compare(0, 5, "FFMUX") == 0)
+                return true;
+        }
         auto site = BelSiteKey::unpack(extra_data.site_key);
         // Check site variant of PIP matches configured site variant of tile
         if (site.site >= 0 && site.site < int(tile_status[pip.tile].site_variant.size())) {
@@ -1252,6 +1421,7 @@ void XilinxImpl::prePlace()
         build_delay_matrix();
     }
     apply_loc_constraints();
+    apply_pblock();
     init_clock_tree();
     assign_cell_tags();
     index_control_sets();

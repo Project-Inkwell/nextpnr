@@ -155,6 +155,8 @@ struct XilinxImpl : HimbaechelAPI
     void notifyBelChange(BelId bel, CellInfo *cell) override;
     void update_logic_bel(BelId bel, CellInfo *cell);
     void update_bram_bel(BelId bel, CellInfo *cell);
+    bool checkBelAvail(BelId bel) const override;
+    bool checkWireAvail(WireId wire) const override;
 
     bool isBelLocationValid(BelId bel, bool explain_invalid = false) const override;
     bool getCellDelay(const CellInfo *cell, IdString fromPort, IdString toPort, DelayQuad &delay) const override;
@@ -193,13 +195,17 @@ struct XilinxImpl : HimbaechelAPI
     bool bufce_can_reach_leaf(BelId bel) const;
     bool track_held_by_bufg_gt(BelId bel) const;
     mutable std::vector<std::vector<BelId>> bufg_gt_bels_by_track;
+    mutable dict<std::pair<BelId, IdString>, WireId> cmt_clk_in_cache;
+    WireId cmt_shared_clk_in(BelId bel, IdString pin) const;
+    bool cmt_clk_in_conflict(BelId bel) const;
+    void parse_pblock_bounds();
     // The routing wires that carry a GT channel's DRP address, data and
     // enables into it (one or two hops uphill of those bel pins), built once.
     mutable pool<WireId> gt_drp_inputs;
     mutable bool gt_drp_inputs_valid = false;
     bool is_gt_drp_input(WireId wire) const;
     bool checkPipAvail(PipId pip) const override { return !is_pip_unavail(pip); }
-    bool checkPipAvailForNet(PipId pip, const NetInfo *net) const override { return !is_pip_unavail(pip); }
+    bool checkPipAvailForNet(PipId pip, const NetInfo *net) const override;
 
     // Flow management
     void parse_xdc(const std::string &filename);
@@ -217,6 +223,15 @@ struct XilinxImpl : HimbaechelAPI
     void apply_holdbufs();
     void close_routed_tiles();
     pool<int> frozen_tiles; // tiles holding -o preplaced cells: no other cell may go there
+    // Optional rectangular placement + routing containment (-o pblock=x0,y0,x1,y1)
+    bool pblock_active = false;
+    int pblock_x0 = 0, pblock_y0 = 0, pblock_x1 = 0, pblock_y1 = 0;
+    pool<int> pblock_anchor_tiles; // boundary anchor CLE + adjacent INT tiles for locked PR boundary cells
+    pool<int> pblock_anchor_cle_tiles;
+    pool<WireId> pblock_reserved_wires; // canonical wires reserved for static->PR boundary entry PIPs
+    pool<std::pair<int, int32_t>> pblock_reserved_tile_wires; // (tile, tile_wire_idx) reserved PIP destinations
+    bool tile_in_pblock(int tile) const;
+    void apply_pblock();
     void postPlace() override;
     void postRoute() override;
     void postRouteArchInfo() override;

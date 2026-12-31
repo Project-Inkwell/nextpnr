@@ -2150,6 +2150,7 @@ void XilinxImpl::pack()
     if (args.options.count("xdc")) {
         parse_xdc(args.options["xdc"].as<std::string>());
     }
+    parse_pblock_bounds();
     resolve_user_bels();
     // The reference placement first for the cells that exist before packing
     // (prePlace pins the packer's own afterwards), so the packer's single-site

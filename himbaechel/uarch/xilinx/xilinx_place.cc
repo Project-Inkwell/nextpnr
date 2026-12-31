@@ -797,8 +797,104 @@ bool XilinxImpl::isBelLocationValid(BelId bel, bool explain_invalid) const
             if (track_held_by_bufg_gt(bel))
                 return false;
         }
+        if (ci != nullptr && cmt_clk_in_conflict(bel))
+            return false;
+    } else if (ctx->getBelType(bel) == id_BUFGCTRL) {
+        CellInfo *ci = ctx->getBoundBelCell(bel);
+        if (ci != nullptr && cmt_clk_in_conflict(bel))
+            return false;
     }
     return true;
+}
+
+WireId XilinxImpl::cmt_shared_clk_in(BelId bel, IdString pin) const
+{
+    auto key = std::make_pair(bel, pin);
+    auto it = cmt_clk_in_cache.find(key);
+    if (it != cmt_clk_in_cache.end())
+        return it->second;
+    WireId res = WireId();
+    WireId w = ctx->getBelPinWire(bel, pin);
+    if (w != WireId()) {
+        pool<WireId> seen{w};
+        std::vector<WireId> fr{w};
+        for (int d = 0; d < 4 && res == WireId(); d++) {
+            std::vector<WireId> nxt;
+            for (WireId cur : fr) {
+                std::string wn = ctx->nameOfWire(cur);
+                if (wn.find("CLK_BUFGCE_") != std::string::npos && wn.find("_CLK_IN") != std::string::npos) {
+                    res = cur;
+                    break;
+                }
+                for (PipId p : ctx->getPipsUphill(cur)) {
+                    WireId s = ctx->getPipSrcWire(p);
+                    if (seen.insert(s).second)
+                        nxt.push_back(s);
+                }
+            }
+            fr = std::move(nxt);
+        }
+    }
+    cmt_clk_in_cache[key] = res;
+    return res;
+}
+
+bool XilinxImpl::cmt_clk_in_conflict(BelId bel) const
+{
+    if (bel_tile_type(bel).str(ctx) != "CMT_L")
+        return false;
+    CellInfo *ci = ctx->getBoundBelCell(bel);
+    if (ci == nullptr || !ci->type.in(id_BUFCE_BUFCE, id_BUFGCTRL))
+        return false;
+    std::pair<WireId, NetInfo *> need[2];
+    int nneed = 0;
+    if (ci->type == id_BUFCE_BUFCE) {
+        NetInfo *pn = ci->getPort(id_I);
+        if (pn != nullptr) {
+            WireId w = cmt_shared_clk_in(bel, id_I);
+            if (w != WireId())
+                need[nneed++] = {w, pn};
+        }
+    } else {
+        for (IdString p : {id_I0, id_I1}) {
+            NetInfo *pn = ci->getPort(p);
+            if (pn != nullptr) {
+                WireId w = cmt_shared_clk_in(bel, p);
+                if (w != WireId())
+                    need[nneed++] = {w, pn};
+            }
+        }
+    }
+    if (nneed == 0)
+        return false;
+    Loc cloc = ctx->getBelLocation(bel);
+    for (BelId other : ctx->getBelsByTile(cloc.x, cloc.y)) {
+        if (other == bel)
+            continue;
+        CellInfo *oci = ctx->getBoundBelCell(other);
+        if (oci == nullptr || !oci->type.in(id_BUFCE_BUFCE, id_BUFGCTRL))
+            continue;
+        if (oci->type == id_BUFCE_BUFCE) {
+            NetInfo *on = oci->getPort(id_I);
+            if (on != nullptr) {
+                WireId ow = cmt_shared_clk_in(other, id_I);
+                for (int i = 0; i < nneed; i++)
+                    if (ow == need[i].first && on != need[i].second)
+                        return true;
+            }
+        } else {
+            for (IdString op : {id_I0, id_I1}) {
+                NetInfo *on = oci->getPort(op);
+                if (on != nullptr) {
+                    WireId ow = cmt_shared_clk_in(other, op);
+                    for (int i = 0; i < nneed; i++)
+                        if (ow == need[i].first && on != need[i].second)
+                            return true;
+                }
+            }
+        }
+    }
+    return false;
 }
 
 // A BUFGCE or BUFG_GT site drives the clock track its Y names modulo 24
